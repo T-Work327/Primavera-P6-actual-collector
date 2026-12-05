@@ -115,13 +115,15 @@ if not USERS:
 # To change what a role can do, edit its set here — all users with that role
 # are updated instantly without touching individual user records.
 PERMISSIONS = {
-    "viewer":    {"view"},
-    "engineer":  {"view", "submit", "import", "photos", "sitewalk"},
+    "viewer":    {"view", "sitemap"},
+    "engineer":  {"view", "submit", "import", "photos", "sitewalk", "logic",
+                  "sitemap"},
     "admin":     {"view", "submit", "import", "export", "photos",
-                  "settings", "sitewalk",},
+                  "settings", "sitewalk", "logic", "sitemap"},
     "developer": {"view", "submit", "import", "export", "photos",
                   "settings", "sitewalk", "manage_users",
-                  "tab_order", "tab_visibility"},
+                  "tab_order", "tab_visibility", "logic", "sitemap",
+                  "sitemap_manage"},
 }
 
 def has_permission(perm: str) -> bool:
@@ -138,6 +140,7 @@ ASSIGN_FILE   = Path("p6_photo_assignments.json")
 PROJ_SETTINGS  = Path("p6_project_settings.json")
 NOTIF_FILE     = Path("p6_notifications.json")
 TAB_VIS_FILE   = Path("p6_tab_visibility.json")
+LOGIC_FILE     = Path("p6_logic.json")
 LOOKAHEADDAYS= 14
 
 USER_DATA = "DurationQtyType=QT_Day\nShowAsPercentage=0\nSmallScaleQtyType=QT_Hour\nDateFormat=dd/mm/yyyy\nCurrencyFormat=US Dollar"
@@ -598,7 +601,7 @@ def build_excel(entries: list[dict], project_name: str = "") -> bytes:
                             value=comments_to_export(entry.get("_comments", [])))
             elif key == "wbs_id" and project_name and value:
                 # Replace existing prefix with the supplied project name
-                new_wbs = project_name.strip() + "." + strip_wbs_prefix(str(value))
+                new_wbs = make_wbs_with_project(project_name.strip(), strip_wbs_prefix(str(value)))
                 c = ws.cell(row=row_idx, column=col_idx, value=new_wbs)
             else:
                 c = ws.cell(row=row_idx, column=col_idx, value=str(value) if value != "" else "")
@@ -663,6 +666,173 @@ HEADER_KEY_MAP = {
     "predicted start": "predicted_start",
     "task type": "task_type",
 }
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LOGIC / RELATIONSHIPS STORAGE
+# Stored as a list of records in p6_logic.json:
+#   {type, driver, constrained, lag, project}
+# type:        P6 relationship type — FS, SS, FF, SF
+# driver:      predecessor activity_id
+# constrained: successor activity_id
+# lag:         working days (converted from P6 hours)
+# project:     project name derived from WBS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def load_logic() -> list[dict]:
+    if LOGIC_FILE.exists():
+        try:
+            return json.loads(LOGIC_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return []
+    return []
+
+def save_logic(records: list[dict]) -> None:
+    LOGIC_FILE.write_text(
+        json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+def compute_total_float(durations: dict, edges: list, end_id: str) -> dict:
+    """
+    Critical Path Method float for a small network, in working days.
+
+    durations: {activity_id: duration}
+    edges:     [(driver, constrained, type, lag), ...]  type is FS/SS/FF/SF
+    end_id:    the activity whose finish is the target (its latest finish
+               is pinned to its own earliest finish)
+
+    Returns {activity_id: total_float}. Zero (or negative) float means the
+    activity is critical to end_id. Relaxation is capped so that a logic
+    loop in the data cannot hang the app.
+    """
+    ids = list(durations.keys())
+    if end_id not in durations:
+        return {a: 0 for a in ids}
+
+    es = {a: 0 for a in ids}                       # earliest start
+    for _ in range(len(ids) + 1):
+        changed = False
+        for p, s, t, lag in edges:
+            if p not in es or s not in es:
+                continue
+            if t == "SS":
+                c = es[p] + lag
+            elif t == "FF":
+                c = es[p] + durations[p] + lag - durations[s]
+            elif t == "SF":
+                c = es[p] + lag - durations[s]
+            else:                                  # FS (default)
+                c = es[p] + durations[p] + lag
+            if c > es[s]:
+                es[s] = c
+                changed = True
+        if not changed:
+            break
+
+    finish = es[end_id] + durations[end_id]
+    # Only the target activity is pinned. Every other activity is constrained
+    # by its successors, as in standard CPM (pinning them all to the target's
+    # finish would wrongly make long SS/FF/SF predecessors look critical).
+    INF = float("inf")
+    lf = {a: INF for a in ids}                     # latest finish
+    lf[end_id] = finish
+    for _ in range(len(ids) + 1):
+        changed = False
+        for p, s, t, lag in edges:
+            if p not in lf or s not in lf:
+                continue
+            ls_s = lf[s] - durations[s]
+            if t == "SS":
+                c = ls_s - lag + durations[p]
+            elif t == "FF":
+                c = lf[s] - lag
+            elif t == "SF":
+                c = lf[s] - lag + durations[p]
+            else:                                  # FS (default)
+                c = ls_s - lag
+            if c < lf[p]:
+                lf[p] = c
+                changed = True
+        if not changed:
+            break
+
+    for a in ids:                                  # no path to target: no slack
+        if lf[a] == INF:
+            lf[a] = finish
+    return {a: int(lf[a] - durations[a] - es[a]) for a in ids}
+
+def read_p6_logic(file_bytes: bytes, project: str) -> tuple[list[dict], list[str]]:
+    """
+    Read the TASKPRED sheet from a P6 Excel export and return a list of
+    logic relationship records.
+
+    P6 TASKPRED columns (row 1 = field keys, row 2 = headers):
+        task_id       — successor activity_id
+        pred_task_id  — predecessor activity_id
+        pred_type     — FS, SS, FF, SF
+        lag_hr_cnt    — lag in hours (divide by 8 for working days)
+
+    Returns (records, warnings).
+    """
+    import openpyxl
+    warnings = []
+    records  = []
+
+    try:
+        wb = openpyxl.load_workbook(
+            filename=__import__("io").BytesIO(file_bytes),
+            read_only=True, data_only=True
+        )
+    except Exception as e:
+        return [], [f"Could not open Excel file: {e}"]
+
+    if "TASKPRED" not in wb.sheetnames:
+        return [], ["No TASKPRED sheet found in this file. "
+                    "Make sure you exported logic relationships from P6."]
+
+    ws    = wb["TASKPRED"]
+    rows  = list(ws.iter_rows(values_only=True))
+    if len(rows) < 2:
+        return [], ["TASKPRED sheet is empty."]
+
+    # Row 1 = field keys, row 2 = headers — build col map from row 1
+    FIELD_MAP = {
+        "task_id":      "constrained",
+        "pred_task_id": "driver",
+        "pred_type":    "type",
+        "lag_hr_cnt":   "lag",
+    }
+    col_map = {}
+    for ci, cell in enumerate(rows[0]):
+        key = str(cell).strip().lower() if cell else ""
+        if key in FIELD_MAP:
+            col_map[ci] = FIELD_MAP[key]
+
+    if not col_map:
+        return [], ["Could not identify TASKPRED columns. "
+                    "Expected field keys: task_id, pred_task_id, pred_type, lag_hr_cnt."]
+
+    for row in rows[2:]:
+        if not any(row):
+            continue
+        rec = {"type": "FS", "driver": "", "constrained": "", "lag": 0, "project": project}
+        for ci, field in col_map.items():
+            if ci >= len(row) or row[ci] is None:
+                continue
+            raw = row[ci]
+            if field == "lag":
+                try:
+                    hrs  = float(str(raw).strip())
+                    rec["lag"] = int(hrs / 8) if hrs > 8 else int(hrs)
+                except (ValueError, TypeError):
+                    rec["lag"] = 0
+            else:
+                rec[field] = str(raw).strip()
+
+        if rec["driver"] and rec["constrained"]:
+            records.append(rec)
+
+    return records, warnings
+
 
 def read_p6_excel(file_bytes: bytes) -> tuple:
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
@@ -795,6 +965,8 @@ def strip_wbs_prefix(wbs) -> str:
     parts = wbs.strip().split(".", 1)
     if len(parts) == 2 and not parts[0].isdigit():
         return parts[1]
+    if len(parts) == 1 and parts[0] and not parts[0].isdigit():
+        return ""            # the project's own root WBS: nothing after the prefix
     return wbs.strip()
 
 
@@ -821,7 +993,9 @@ def get_project_from_wbs(wbs) -> str:
     if not wbs:
         return "(Unassigned)"
     parts = wbs.strip().split(".", 1)
-    if len(parts) == 2 and not parts[0].isdigit():
+    # A non-numeric first segment is the project. It may stand alone: activities
+    # sitting directly on a project's root WBS element have just "ProjectName".
+    if parts[0] and not parts[0].isdigit():
         return parts[0]
     return "(Unassigned)"
 
@@ -877,6 +1051,19 @@ def rename_project(entries: list[dict], old_name: str, new_name: str) -> tuple[l
         save_assignments(assignments)
         for _k in ("photo_assignments","photo_to_aids","aid_to_pids","_assign_sig"):
             st.session_state.pop(_k, None)
+
+    # Move the project's settings (report date, calendar, last walk date, allowed
+    # users, per-user roles) to the new name. Without this a rename silently drops
+    # them, and an empty allowed-users list means the project opens to everyone.
+    # When merging into a project that already has settings, its settings win.
+    proj_settings = load_project_settings()
+    if old_name in proj_settings:
+        if new_name not in proj_settings:
+            proj_settings[new_name] = proj_settings[old_name]
+        del proj_settings[old_name]
+        save_project_settings(proj_settings)
+
+    rename_project_drawings(old_name, new_name)
 
     return entries, changed
 
@@ -1142,39 +1329,1154 @@ def get_accessible_projects(username: str, all_projects: list[str]) -> list[str]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# WORKING DAYS & DURATION CALCULATIONS
-# Weekends excluded; public holidays can be added to HOLIDAYS set later.
+# P6 XER IMPORT
+# An XER is Primavera's native export: one tab-separated text file holding many
+# tables ("%T name", "%F field names", "%R row values"). One read gives the
+# activities with their as-built progress, the logic (TASKPRED) and the
+# calendars (CALENDAR), for every project in the file.
+#
+# Things the real files taught us (checked against exports from P6 5.0 and 6.0):
+#   - Text is not UTF-8. Western files are cp1252; other regions use other code
+#     pages, so the encoding can be chosen.
+#   - Dates are "2003-10-01 08:00", with no seconds.
+#   - Durations and lags are in HOURS. They are converted to days with the
+#     activity's calendar, and older exports have no hours-per-day column, so it
+#     is worked out from the calendar's work periods.
+#   - The project's default calendar is not necessarily the one its activities
+#     use, so calendars are ranked by how many activities use them.
 # ══════════════════════════════════════════════════════════════════════════════
 
+import math as _math
+from collections import Counter as _Counter
+
+XER_STATUS = {"TK_NotStart": "Not Started", "TK_Active": "In Progress",
+              "TK_Complete": "Completed"}
+XER_TASK_TYPE = {"TT_Task": "Task Dependent", "TT_Rsrc": "Resource Dependent",
+                 "TT_LOE": "Level of Effort", "TT_Mile": "Start Milestone",
+                 "TT_FinMile": "Finish Milestone", "TT_WBS": "WBS Summary"}
+XER_REL_TYPE = {"PR_FS": "FS", "PR_SS": "SS", "PR_FF": "FF", "PR_SF": "SF"}
+# The task user field the app's Excel import/export calls user_field_813
+XER_COMMENTS_UDF_ID = "813"
+XER_ENCODINGS = {
+    "Automatic (UTF-8, otherwise Western European)": "",
+    "Western European (cp1252)": "cp1252",
+    "Central European (cp1250)": "cp1250",
+    "Cyrillic (cp1251)": "cp1251",
+    "Greek (cp1253)": "cp1253",
+    "Turkish (cp1254)": "cp1254",
+    "Arabic (cp1256)": "cp1256",
+    "UTF-8": "utf-8",
+}
+_XER_TABLES = {"PROJECT", "PROJWBS", "TASK", "TASKPRED", "CALENDAR",
+               "UDFTYPE", "UDFVALUE"}
+
+
+# ── P6 calendar data ─────────────────────────────────────────────────────────
+# Each calendar's rules are one text value, e.g.
+#   (0||CalendarData()(
+#     (0||DaysOfWeek()(
+#       (0||1()())                                <- day 1 = Sunday; no periods = off
+#       (0||2()((0||0(s|08:00|f|12:00)())(0||1(s|13:00|f|17:00)())))
+#       ...))
+#     (0||Exceptions()(
+#       (0||0(d|43101)())                         <- Excel date serial; off
+# Days are numbered 1 = Sunday ... 7 = Saturday. An exception with work periods
+# is a working day, one without is a non-working day.
+
+def p6_serial_to_date(n) -> date:
+    """P6 / Excel date serial number to a date (1899-12-30 is serial 0)."""
+    return date(1899, 12, 30) + _timedelta(days=int(float(n)))
+
+
+def _p6_period_hours(attrs: str) -> float:
+    """Length in hours of a work period given as 's|08:00|f|17:00'."""
+    parts = attrs.split("|")
+    kv = dict(zip(parts[0::2], parts[1::2]))
+
+    def _mins(t):
+        h, m = str(t).split(":")[:2]
+        return int(h) * 60 + int(m)
+
+    try:
+        s, f = _mins(kv["s"]), _mins(kv["f"])
+    except (KeyError, ValueError):
+        return 0.0
+    if f <= s:                      # e.g. 00:00 to 00:00 is a 24-hour period
+        f += 24 * 60
+    return (f - s) / 60.0
+
+
+def _p6_parse_node(s: str, i: int):
+    """Parse one '(idx||name(attrs)(children))' node starting at s[i] == '('."""
+    n = len(s)
+    if i >= n or s[i] != "(":
+        raise ValueError("expected '('")
+    name_start = s.index("||", i) + 2
+    k = s.index("(", name_start)
+    name = s[name_start:k].strip()
+    close = s.index(")", k)
+    attrs = s[k + 1:close]
+    pos = close + 1
+    while pos < n and s[pos].isspace():
+        pos += 1
+    children = []
+    if pos < n and s[pos] == "(":
+        pos += 1
+        while True:
+            while pos < n and s[pos].isspace():
+                pos += 1
+            if pos >= n:
+                raise ValueError("unterminated children")
+            if s[pos] == ")":
+                pos += 1
+                break
+            child, pos = _p6_parse_node(s, pos)
+            children.append(child)
+    while pos < n and s[pos].isspace():
+        pos += 1
+    if pos >= n or s[pos] != ")":
+        raise ValueError("expected ')' closing node")
+    return {"name": name, "attrs": attrs, "children": children}, pos + 1
+
+
+def parse_p6_calendar_data(blob) -> dict | None:
+    """
+    Parse a P6 calendar's rules text. Returns
+      {"work_days": [python weekdays], "exceptions": [...], "hours_per_day": float|None}
+    or None if the text isn't recognisable calendar data.
+    """
+    if not blob or "DaysOfWeek" not in str(blob):
+        return None
+    s = (str(blob).replace("\x7f", " ").replace("\r", " ")
+                  .replace("\n", " ").replace("\t", " "))
+    try:
+        root, _ = _p6_parse_node(s, s.index("("))
+    except (ValueError, IndexError):
+        return None
+
+    def _child(node, name):
+        return next((c for c in node["children"] if c["name"] == name), None)
+
+    dow = _child(root, "DaysOfWeek")
+    if dow is None:
+        return None
+
+    work_days, day_hours = [], []
+    for day in dow["children"]:
+        try:
+            p6_day = int(day["name"])
+        except ValueError:
+            continue
+        if not 1 <= p6_day <= 7 or not day["children"]:
+            continue                                # no work periods = non-working
+        work_days.append((p6_day - 2) % 7)          # P6 1=Sun -> Python 6; 2=Mon -> 0
+        day_hours.append(sum(_p6_period_hours(p["attrs"]) for p in day["children"]))
+
+    common = _Counter(round(h, 2) for h in day_hours if h > 0).most_common(1)
+    hours_per_day = common[0][0] if common else None
+
+    exceptions = []
+    exc_node = _child(root, "Exceptions")
+    for e in (exc_node["children"] if exc_node else []):
+        parts = e["attrs"].split("|")
+        kv = dict(zip(parts[0::2], parts[1::2]))
+        try:
+            d = p6_serial_to_date(kv["d"])
+        except (KeyError, ValueError, OverflowError):
+            continue
+        if not 1990 <= d.year <= 2100:
+            continue
+        exceptions.append({"date": d.isoformat(),
+                           "working": bool(e["children"]), "note": ""})
+
+    return {"work_days": sorted(work_days), "exceptions": exceptions,
+            "hours_per_day": hours_per_day}
+
+
+def _weekday_pattern(days: list[int]) -> str:
+    """[0,1,2,3,4] -> 'Mon–Fri'; otherwise a comma list."""
+    names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    days = sorted(days)
+    if not days:
+        return "no working days"
+    if len(days) > 2 and days == list(range(days[0], days[-1] + 1)):
+        return f"{names[days[0]]}–{names[days[-1]]}"
+    return ", ".join(names[d] for d in days)
+
+
+# ── XER file reading ─────────────────────────────────────────────────────────
+
+def decode_xer(data: bytes, encoding: str = "") -> tuple[str, str]:
+    """Decode an XER file. With no encoding given: UTF-8 if it is valid UTF-8,
+    otherwise Windows-1252 (what P6 writes on Western systems)."""
+    if encoding:
+        return data.decode(encoding, errors="replace"), encoding
+    try:
+        return data.decode("utf-8-sig"), "utf-8"
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace"), "cp1252"
+
+
+def parse_xer_tables(text: str, wanted=_XER_TABLES) -> tuple[dict, list[str]]:
+    """Return ({table: [row dicts]}, header fields). Only `wanted` tables are
+    kept (a large export has dozens of others that are skipped cheaply)."""
+    tables, header = {}, []
+    cur, fields, keep = None, None, False
+    for ln in text.split("\n"):             # not splitlines(): text can hold odd line separators
+        ln = ln.rstrip("\r")
+        if not ln:
+            continue
+        if ln.startswith("%R"):
+            if keep and fields:
+                vals = ln.split("\t")[1:]
+                if len(vals) < len(fields):
+                    vals += [""] * (len(fields) - len(vals))
+                tables[cur].append(dict(zip(fields, vals)))
+        elif ln.startswith("%T"):
+            cur = ln.split("\t")[1].strip() if "\t" in ln else ""
+            keep, fields = cur in wanted, None
+            if keep:
+                tables[cur] = []
+        elif ln.startswith("%F"):
+            fields = ln.split("\t")[1:] if keep else None
+        elif ln.startswith("%E"):
+            break
+        elif ln.startswith("ERMHDR"):
+            header = ln.split("\t")
+    return tables, header
+
+
+def _xer_dt(raw: str) -> str:
+    """'2003-10-01 08:00' -> the app's stored format ('2003-10-01T08:00:00')."""
+    raw = (raw or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return dt_to_iso(datetime.strptime(raw, fmt))
+        except ValueError:
+            continue
+    return ""
+
+
+def _num(raw) -> float:
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _round_half_away(x: float) -> int:
+    return int(_math.copysign(_math.floor(abs(x) + 0.5), x))
+
+
+def _xer_wbs_paths(wbs_rows: list[dict]) -> dict[str, str]:
+    """wbs_id -> 'ROOT.1.2.3', the dotted code path from the project's root
+    WBS element, which is the form the app uses (its first segment is the project)."""
+    by_id = {w["wbs_id"]: w for w in wbs_rows}
+    cache: dict[str, str] = {}
+
+    def path(wid: str, depth: int = 0) -> str:
+        if wid in cache:
+            return cache[wid]
+        w = by_id.get(wid)
+        if w is None or depth > 60:
+            return ""
+        name = (w.get("wbs_short_name") or "").strip()
+        parent = w.get("parent_wbs_id", "")
+        if w.get("proj_node_flag") == "Y" or parent not in by_id:
+            res = name
+        else:
+            up = path(parent, depth + 1)
+            res = f"{up}.{name}" if up else name
+        cache[wid] = res
+        return res
+
+    return {wid: path(wid) for wid in by_id}
+
+
+def _xer_pattern_days(parsed) -> list[int]:
+    return parsed["work_days"] if parsed else []
+
+
+@st.cache_data(show_spinner=False, max_entries=3)
+def read_p6_xer(data: bytes, encoding: str = "") -> dict:
+    """
+    Read an XER export. Returns
+      {"encoding", "version", "warnings": [...], "comments_udf_found": bool,
+       "projects": {proj_id: {
+            "name", "data_date", "importable", "warnings": [...],
+            "activities": [rows in the same shape as read_p6_excel's],
+            "logic":      [{"type","driver","constrained","lag","project"}],
+            "calendars":  [{"id","name","hours_per_day","tasks","is_default",
+                            "pattern","exceptions","parsed"}]  (most used first)}}}
+    """
+    text, used = decode_xer(data, encoding)
+    tables, header = parse_xer_tables(text)
+    out = {"encoding": used, "version": header[1] if len(header) > 1 else "",
+           "warnings": [], "comments_udf_found": False, "projects": {}}
+
+    projects = tables.get("PROJECT", [])
+    tasks    = tables.get("TASK", [])
+    if not projects or not tasks:
+        out["warnings"].append(
+            "This doesn't look like a P6 XER export: no PROJECT / TASK data was found.")
+        return out
+
+    # Calendars: parse once, keyed by id
+    cal_rows, cal_info = {}, {}
+    for c in tables.get("CALENDAR", []):
+        parsed = parse_p6_calendar_data(c.get("clndr_data", ""))
+        hpd = _num(c.get("day_hr_cnt")) or (parsed["hours_per_day"] if parsed else 0) or 8.0
+        cal_rows[c["clndr_id"]] = c
+        cal_info[c["clndr_id"]] = {"parsed": parsed, "hours_per_day": hpd}
+
+    def hours_per_day(clndr_id: str, fallback: float) -> float:
+        info = cal_info.get(clndr_id)
+        return info["hours_per_day"] if info else fallback
+
+    # Comments live in a task user field, if the file carries it
+    has_udf = any(u.get("udf_type_id") == XER_COMMENTS_UDF_ID and u.get("table_name") == "TASK"
+                  for u in tables.get("UDFTYPE", []))
+    out["comments_udf_found"] = has_udf
+    comments = {}
+    if has_udf:
+        for v in tables.get("UDFVALUE", []):
+            if v.get("udf_type_id") == XER_COMMENTS_UDF_ID and v.get("udf_text"):
+                comments[v["fk_id"]] = v["udf_text"]
+
+    wbs_by_proj = {}
+    for w in tables.get("PROJWBS", []):
+        wbs_by_proj.setdefault(w["proj_id"], []).append(w)
+
+    task_proj = {t["task_id"]: t["proj_id"] for t in tasks}
+    task_code = {t["task_id"]: (t.get("task_code") or "").strip() for t in tasks}
+    task_hpd  = {}
+
+    for p in projects:
+        pid = p["proj_id"]
+        name = (p.get("proj_short_name") or pid).strip()
+        warns = []
+        paths = _xer_wbs_paths(wbs_by_proj.get(pid, []))
+        default_cal = p.get("clndr_id", "")
+        default_hpd = hours_per_day(default_cal, 8.0)
+
+        importable = True
+        if name.isdigit():
+            importable = False
+            warns.append(
+                f"Project ID “{name}” is all digits, and the app identifies a project "
+                "by a non-numeric first WBS segment, so it can't be imported.")
+
+        acts, unknown_status = [], 0
+        cal_use = _Counter()
+        for t in (x for x in tasks if x["proj_id"] == pid):
+            hpd = hours_per_day(t.get("clndr_id", ""), default_hpd)
+            task_hpd[t["task_id"]] = hpd
+            cal_use[t.get("clndr_id", "")] += 1
+
+            status = XER_STATUS.get(t.get("status_code", ""))
+            if status is None:
+                unknown_status += 1
+                status = "Not Started"
+
+            remain_h = _num(t.get("remain_drtn_hr_cnt"))
+            target_h = _num(t.get("target_drtn_hr_cnt"))
+            ptype = t.get("complete_pct_type", "")
+            if status == "Completed":
+                pct, remaining = 100, "0"
+            elif status == "Not Started":
+                pct, remaining = 0, str(_round_half_away(remain_h / hpd)) if t.get("remain_drtn_hr_cnt") else ""
+            else:
+                if ptype == "CP_Phys":
+                    pct_f = _num(t.get("phys_complete_pct"))
+                elif ptype == "CP_Units":
+                    done = _num(t.get("act_work_qty")) + _num(t.get("act_equip_qty"))
+                    left = _num(t.get("remain_work_qty")) + _num(t.get("remain_equip_qty"))
+                    pct_f = done / (done + left) * 100 if (done + left) > 0 else (
+                        (target_h - remain_h) / target_h * 100 if target_h > 0 else 0)
+                else:                                   # CP_Drtn, and anything unknown
+                    pct_f = (target_h - remain_h) / target_h * 100 if target_h > 0 else 0
+                pct = max(0, min(100, _round_half_away(pct_f)))
+                remaining = str(_round_half_away(remain_h / hpd)) if t.get("remain_drtn_hr_cnt") else ""
+
+            wbs = paths.get(t.get("wbs_id", ""), "") or name
+            acts.append({
+                "activity_id":       (t.get("task_code") or "").strip(),
+                "activity_name":     (t.get("task_name") or "").strip(),
+                "activity_status":   status,
+                "actual_start":      _xer_dt(t.get("act_start_date")),
+                "actual_finish":     _xer_dt(t.get("act_end_date")),
+                "pct_complete":      str(pct),
+                "remaining_dur":     remaining,
+                "complete_pct_type": "Physical",
+                "wbs_id":            wbs,
+                "comments_import":   comments.get(t["task_id"], ""),
+                "predicted_start":   _xer_dt(t.get("act_start_date")) or
+                                     _xer_dt(t.get("early_start_date")) or
+                                     _xer_dt(t.get("target_start_date")),
+                "task_type":         XER_TASK_TYPE.get(t.get("task_type", ""), ""),
+            })
+        if unknown_status:
+            warns.append(f"{unknown_status} activities had an unrecognised status and were "
+                         "imported as Not Started.")
+
+        logic, skipped = [], 0
+        for r in tables.get("TASKPRED", []):
+            if r.get("proj_id") != pid:
+                continue
+            driver, succ = r.get("pred_task_id", ""), r.get("task_id", "")
+            if task_proj.get(driver) != pid or succ not in task_code:
+                skipped += 1                             # other project, or not in this file
+                continue
+            logic.append({
+                "type":        XER_REL_TYPE.get(r.get("pred_type", ""), "FS"),
+                "driver":      task_code[driver],
+                "constrained": task_code[succ],
+                "lag":         _round_half_away(_num(r.get("lag_hr_cnt")) / (task_hpd.get(driver) or default_hpd)),
+                "project":     name,
+            })
+        if skipped:
+            warns.append(f"{skipped} relationships link to activities outside this project "
+                         "or file and were left out.")
+
+        cals = []
+        for cid in {*cal_use, default_cal} - {""}:
+            if cid not in cal_rows:
+                continue
+            parsed = cal_info[cid]["parsed"]
+            cals.append({
+                "id": cid, "name": (cal_rows[cid].get("clndr_name") or cid).strip(),
+                "hours_per_day": cal_info[cid]["hours_per_day"],
+                "tasks": cal_use.get(cid, 0), "is_default": cid == default_cal,
+                "pattern": _weekday_pattern(_xer_pattern_days(parsed)),
+                "exceptions": len({e["date"] for e in parsed["exceptions"]}) if parsed else 0,
+                "parsed": parsed,
+            })
+        cals.sort(key=lambda c: (-c["tasks"], not c["is_default"], c["name"].lower()))
+
+        out["projects"][pid] = {
+            "name": name, "data_date": _xer_dt(p.get("last_recalc_date")),
+            "importable": importable, "warnings": warns,
+            "activities": acts, "logic": logic, "calendars": cals,
+        }
+    return out
+
+
+# ── XER import: choices shown to the user, and applying logic / calendars ────
+
+XER_MODE = "P6 XER (activities + logic + calendar)"
+
+
+def xer_import_ui(file_bytes: bytes, username: str):
+    """
+    Summary and choices for an XER import. Returns (activity_rows, warnings, plan).
+    activity_rows are in the shape read_p6_excel produces, so they go through the
+    normal P6 matching / conflict review. plan holds the logic and calendars to
+    apply when the import is confirmed, or is None if there is nothing to offer.
+    """
+    import hashlib
+    enc_label = st.selectbox(
+        "Text encoding", list(XER_ENCODINGS), key="xer_encoding",
+        help="P6 doesn't record which code page it used. Check the sample activity "
+             "names below; if they look garbled, pick the right one (for example "
+             "Arabic for names written in Arabic).",
+    )
+    with st.spinner("Reading XER file…"):
+        xer = read_p6_xer(file_bytes, XER_ENCODINGS[enc_label])
+    warnings = list(xer["warnings"])
+    if not xer["projects"]:
+        return [], warnings, None
+
+    existing = set(get_all_projects(load_entries()))
+    st.caption(f"P6 export version {xer['version'] or '?'} · read as {xer['encoding']}")
+    first = next(iter(xer["projects"].values()))
+    sample = [a["activity_name"] for a in first["activities"][:3] if a["activity_name"]]
+    if sample:
+        st.caption("Sample activity names: " + "  ·  ".join(f"“{s[:40]}”" for s in sample))
+    if not xer["comments_udf_found"]:
+        st.caption(f"This file has no task user field {XER_COMMENTS_UDF_ID}, "
+                   "so no comments will be imported.")
+
+    c1, c2, c3 = st.columns(3)
+    do_act = c1.checkbox("Activities & as-built progress", value=True, key="xer_do_act")
+    do_logic = c2.checkbox(
+        "Logic (relationships)", value=True, key="xer_do_logic",
+        help="Replaces the stored relationships of each selected project.")
+    do_cal = c3.checkbox(
+        "Calendar", value=True, key="xer_do_cal",
+        help="Replaces each selected project's calendar. Needs an Admin role on the project.")
+
+    avail, notes = {}, []
+    for pid, p in xer["projects"].items():
+        name = p["name"]
+        if not p["importable"]:
+            notes.append(f"{name}: can't be imported (see the warning above).")
+        elif name in existing and not user_can_access_project(username, name):
+            notes.append(f"{name}: you don't have access to this project.")
+        elif not do_act and name not in existing:
+            notes.append(f"{name}: isn't in the app yet, so its activities must be imported first.")
+        else:
+            avail[pid] = p
+        if not p["importable"]:
+            warnings += [f"{name}: {w}" for w in p["warnings"]]
+    for n in notes:
+        st.caption("⚠️ " + n)
+    if not avail:
+        st.info("There is no project in this file that you can import.")
+        return [], warnings, None
+
+    ids = list(avail)
+    chosen = st.multiselect(
+        "Projects to import", options=ids, default=ids,
+        key="xer_projects_" + hashlib.md5("|".join(ids).encode()).hexdigest()[:8],
+        format_func=lambda i: (
+            f"{avail[i]['name']} — {len(avail[i]['activities']):,} activities, "
+            f"{len(avail[i]['logic']):,} relationships"
+            + ("  (new)" if avail[i]["name"] not in existing else "")),
+    )
+    plan = {"projects": [avail[i]["name"] for i in chosen], "logic": {}, "calendars": {},
+            "report_dates": {}}
+    if not chosen:
+        return [], warnings, plan
+
+    # The report date drives the app's duration-% recalculation. A project with none
+    # defaults to today, which would replace imported progress with figures measured
+    # to the wrong date, so offer the schedule's own data date instead.
+    for i in chosen:
+        p, name = avail[i], avail[i]["name"]
+        if not p["data_date"]:
+            continue
+        has_one = get_report_date(name) is not None
+        if st.checkbox(
+            f"Set {name}'s report date to the P6 data date ({p['data_date'][:10]})",
+            value=not has_one, key=f"xer_rd_{i}",
+            help="The data date is the as-of date of this schedule update. Ticked by "
+                 "default only when the project has no report date yet.",
+        ):
+            plan["report_dates"][name] = p["data_date"][:10]
+
+    if do_cal:
+        for i in chosen:
+            p, name = avail[i], avail[i]["name"]
+            usable = [c for c in p["calendars"] if c["parsed"] and c["parsed"]["work_days"]]
+            allowed = (name not in existing or
+                       "settings" in PERMISSIONS.get(get_effective_role(username, name), set()))
+            if not usable:
+                st.caption(f"{name}: no readable calendar in this file.")
+                continue
+            if not allowed:
+                st.caption(f"{name}: importing a calendar needs an Admin role on this "
+                           "project, so it will be skipped.")
+                continue
+            pick = st.selectbox(
+                f"Calendar for {name}", options=list(range(len(usable))),
+                format_func=lambda k, u=usable: (
+                    f"{u[k]['name']} — {u[k]['pattern']}, {u[k]['hours_per_day']:g} h/day, "
+                    f"{u[k]['exceptions']} exceptions · used by {u[k]['tasks']:,} activities"
+                    + ("  · project default" if u[k]["is_default"] else "")),
+                key=f"xer_cal_{i}",
+                help="One calendar per project. The calendar most activities use is listed first.",
+            )
+            c = usable[pick]
+            plan["calendars"][name] = {
+                "name": c["name"], "hours_per_day": c["hours_per_day"],
+                "work_days": c["parsed"]["work_days"], "exceptions": c["parsed"]["exceptions"]}
+
+    for i in chosen:
+        name = avail[i]["name"]
+        if do_logic and avail[i]["logic"]:
+            plan["logic"][name] = avail[i]["logic"]
+        warnings += [f"{name}: {w}" for w in avail[i]["warnings"] if avail[i]["importable"]]
+
+    rows = [a for i in chosen for a in avail[i]["activities"]] if do_act else []
+    return rows, warnings, plan
+
+
+def apply_xer_extras(plan: dict, username: str) -> list[str]:
+    """Apply the logic and calendars from an XER import. Run after the activities
+    are saved, so that a project created by this import already exists and its
+    importer has been made its admin. Returns messages describing what was done."""
+    msgs = []
+    if plan.get("logic"):
+        replace = set(plan["logic"])
+        kept = [r for r in load_logic() if r.get("project") not in replace]
+        fresh = [r for recs in plan["logic"].values() for r in recs]
+        save_logic(kept + fresh)
+        msgs.append(f"{len(fresh):,} relationships for {len(replace)} project(s)")
+    for name, iso in plan.get("report_dates", {}).items():
+        set_report_date(name, date.fromisoformat(iso))
+        msgs.append(f"report date of {name} set to {iso}")
+    applied, skipped = [], []
+    for name, cal in plan.get("calendars", {}).items():
+        if "settings" in PERMISSIONS.get(get_effective_role(username, name), set()):
+            set_calendar(name, cal)
+            applied.append(name)
+        else:
+            skipped.append(name)
+    if applied:
+        msgs.append("calendar set for " + ", ".join(applied))
+    if skipped:
+        msgs.append("calendar skipped (needs Admin) for " + ", ".join(skipped))
+    return msgs
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SITE MAP — project drawings (PDF and images)
+# Files live in p6_drawings/ under random names; p6_drawings.json lists them:
+#   {id, project, name, original_name, filename, kind ("pdf"|"image"), mime,
+#    size_kb, uploaded_by, uploaded_at}
+# PDFs are drawn in the browser by pdf.js, which re-renders the vector content
+# at every zoom level, so lines and text stay sharp however far you zoom in.
+# Images are raster, so they soften when zoomed past their native resolution.
+# ══════════════════════════════════════════════════════════════════════════════
+
+import base64 as _base64
+
+SITEMAP_DIR    = Path("p6_drawings")
+SITEMAP_FILE   = Path("p6_drawings.json")
+SITEMAP_MAX_MB = 40          # per file; the file is also embedded in the viewer page
+SITEMAP_TYPES  = {           # extension -> (kind, mime type)
+    ".pdf":  ("pdf",   "application/pdf"),
+    ".png":  ("image", "image/png"),
+    ".jpg":  ("image", "image/jpeg"),
+    ".jpeg": ("image", "image/jpeg"),
+    ".webp": ("image", "image/webp"),
+}
+
+# Pinned pdf.js release, loaded by the user's browser from jsDelivr.
+PDFJS_VERSION = "3.11.174"
+PDFJS_BASE    = f"https://cdn.jsdelivr.net/npm/pdfjs-dist@{PDFJS_VERSION}/build/"
+
+
+def load_drawings() -> list[dict]:
+    if SITEMAP_FILE.exists():
+        try:
+            return json.loads(SITEMAP_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return []
+    return []
+
+def save_drawings(records: list[dict]) -> None:
+    SITEMAP_FILE.write_text(
+        json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+def drawings_for_project(project: str) -> list[dict]:
+    return [d for d in load_drawings() if d.get("project") == project]
+
+def _drawing_path(rec: dict) -> Path:
+    # Path(...).name stops a tampered record from pointing outside the folder
+    return SITEMAP_DIR / Path(str(rec.get("filename", ""))).name
+
+def get_drawing_bytes(rec: dict) -> bytes | None:
+    path = _drawing_path(rec)
+    return path.read_bytes() if path.is_file() else None
+
+def add_drawing(project: str, name: str, original_name: str, data: bytes,
+                uploaded_by: str) -> tuple[dict | None, str | None]:
+    """Validate and store a drawing. Returns (record, None) or (None, error)."""
+    ext = Path(original_name or "").suffix.lower()
+    if ext not in SITEMAP_TYPES:
+        return None, "Unsupported file type. Upload a PDF, PNG, JPG or WebP file."
+    if not data:
+        return None, "That file is empty."
+    if len(data) > SITEMAP_MAX_MB * 1024 * 1024:
+        return None, (f"That file is {len(data) / 1048576:.1f} MB. "
+                      f"The limit is {SITEMAP_MAX_MB} MB.")
+    kind, mime = SITEMAP_TYPES[ext]
+    if kind == "pdf":
+        if b"%PDF-" not in data[:1024]:
+            return None, "That file doesn't look like a valid PDF."
+    elif _PILLOW:
+        try:
+            Image.open(io.BytesIO(data)).verify()
+        except Exception:
+            return None, "That file couldn't be read as an image."
+
+    SITEMAP_DIR.mkdir(exist_ok=True)
+    filename = f"{uuid.uuid4().hex}{ext}"
+    (SITEMAP_DIR / filename).write_bytes(data)
+    rec = {
+        "id":            uuid.uuid4().hex,
+        "project":       project,
+        "name":          (name or "").strip() or Path(original_name).stem,
+        "original_name": Path(original_name).name,
+        "filename":      filename,
+        "kind":          kind,
+        "mime":          mime,
+        "size_kb":       round(len(data) / 1024, 1),
+        "uploaded_by":   uploaded_by,
+        "uploaded_at":   datetime.now().strftime("%d/%m/%Y %H:%M"),
+    }
+    try:
+        save_drawings(load_drawings() + [rec])
+    except OSError:
+        (SITEMAP_DIR / filename).unlink(missing_ok=True)
+        raise
+    return rec, None
+
+def delete_drawing(drawing_id: str) -> None:
+    keep = []
+    for d in load_drawings():
+        if d.get("id") == drawing_id:
+            _drawing_path(d).unlink(missing_ok=True)
+        else:
+            keep.append(d)
+    save_drawings(keep)
+
+def delete_project_drawings(project: str) -> int:
+    """Remove every drawing (file and record) belonging to a project."""
+    keep, removed = [], 0
+    for d in load_drawings():
+        if d.get("project") == project:
+            _drawing_path(d).unlink(missing_ok=True)
+            removed += 1
+        else:
+            keep.append(d)
+    if removed:
+        save_drawings(keep)
+    return removed
+
+def rename_project_drawings(old_name: str, new_name: str) -> int:
+    records, changed = load_drawings(), 0
+    for d in records:
+        if d.get("project") == old_name:
+            d["project"] = new_name
+            changed += 1
+    if changed:
+        save_drawings(records)
+    return changed
+
+
+# ── Viewer page ───────────────────────────────────────────────────────────────
+# One self-contained page for both kinds. It paints into a viewport-sized canvas
+# and re-renders (pdf.js for PDFs, drawImage for images) whenever the view
+# settles. While you drag or zoom, the last picture is moved with a CSS
+# transform so it feels instant; a fresh render then replaces it. Nothing is
+# ever rasterised at a fixed size, so PDF zoom stays sharp.
+_DRAWING_VIEWER_HTML = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font-family:Arial,Helvetica,sans-serif;background:#e5e7eb}
+  body{display:flex;flex-direction:column}
+  #bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;background:#1C3557;color:#fff;font-size:13px}
+  #bar button{min-width:34px;padding:4px 10px;border:0;border-radius:4px;background:#2d5080;color:#fff;font-size:14px;cursor:pointer}
+  #bar button:hover{background:#3b6aa5}
+  #bar button:disabled{opacity:.4;cursor:default}
+  #bar .sp{flex:1}
+  #wrap{position:relative;flex:1;min-height:0;overflow:hidden;touch-action:none;cursor:grab;background:#f3f4f6}
+  #wrap.drag{cursor:grabbing}
+  #c{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
+  #msg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:80%;padding:12px 16px;background:#fff;border-radius:6px;box-shadow:0 1px 4px rgba(0,0,0,.25);font-size:14px;color:#374151;text-align:center}
+  #msg.err{color:#b91c1c}
+</style></head>
+<body>
+<div id="bar">
+  <button id="zin" title="Zoom in">+</button><button id="zout" title="Zoom out">&minus;</button><button id="fit" title="Fit to view">Fit</button>
+  <span id="zoom"></span>
+  <span id="pager" style="display:none"><button id="prev" title="Previous page">&#9664;</button> <span id="pg"></span> <button id="next" title="Next page">&#9654;</button></span>
+  <span class="sp"></span><span>Scroll to zoom &middot; drag to pan &middot; double-click to zoom in</span>
+</div>
+<div id="wrap"><canvas id="c"></canvas><div id="msg">Loading drawing&hellip;</div></div>
+<script id="payload" type="text/plain">__B64__</script>
+__LIBRARY_TAG__
+<script>
+(function () {
+  "use strict";
+  var CFG = __CFG__;
+  var $ = function (id) { return document.getElementById(id); };
+  var wrap = $("wrap"), cv = $("c"), ctx = cv.getContext("2d"), msg = $("msg");
+
+  var src = null;                       // {w, h, render(canvas, scale, tx, ty, dpr)}
+  var W = 0, H = 0, dpr = 1;
+  var s = 1, tx = 0, ty = 0;            // the view we want (css px)
+  var rs = 1, rtx = 0, rty = 0;         // the view currently painted on the canvas
+  var fitScale = 1, moved = false;
+  var timer = null, task = null, renderId = 0;
+
+  function showMsg(text, isErr) {
+    if (!text) { msg.style.display = "none"; return; }
+    msg.textContent = text; msg.className = isErr ? "err" : ""; msg.style.display = "block";
+  }
+  function measure() {
+    W = wrap.clientWidth; H = wrap.clientHeight; dpr = window.devicePixelRatio || 1;
+    cv.width = Math.max(1, Math.round(W * dpr)); cv.height = Math.max(1, Math.round(H * dpr));
+    cv.style.width = W + "px"; cv.style.height = H + "px";
+  }
+  function applyCss() {
+    var k = s / rs;
+    cv.style.transform = "translate(" + (tx - rtx * k) + "px," + (ty - rty * k) + "px) scale(" + k + ")";
+  }
+  function zoomLabel() { $("zoom").textContent = fitScale ? Math.round(s / fitScale * 100) + "%" : ""; }
+  function schedule(ms) { clearTimeout(timer); timer = setTimeout(paint, ms); }
+
+  function paint() {
+    if (!src || !W || !H) return;
+    if (task) { try { task.cancel(); } catch (e) {} task = null; }
+    var id = ++renderId, want = { s: s, tx: tx, ty: ty };
+    var buf = document.createElement("canvas");       // fresh canvas: no reuse races
+    buf.width = cv.width; buf.height = cv.height;
+    var t = src.render(buf, want.s, want.tx, want.ty, dpr);
+    task = t;
+    t.promise.then(function () {
+      if (id !== renderId) return;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      ctx.drawImage(buf, 0, 0);
+      rs = want.s; rtx = want.tx; rty = want.ty; task = null;
+      applyCss(); showMsg("");
+    }, function (err) {
+      if (id !== renderId) return;
+      if (err && err.name === "RenderingCancelledException") return;
+      showMsg("Could not draw this drawing: " + ((err && err.message) || err), true);
+    });
+  }
+
+  function fit() {
+    measure();
+    if (!src || !W || !H) return;
+    fitScale = Math.min(W / src.w, H / src.h) * 0.96;
+    s = fitScale; tx = (W - src.w * s) / 2; ty = (H - src.h * s) / 2; moved = false;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+    rs = s; rtx = tx; rty = ty;
+    zoomLabel(); applyCss(); schedule(0);
+  }
+  function zoomAt(px, py, factor) {
+    var ns = Math.min(fitScale * CFG.maxZoom, Math.max(fitScale * 0.25, s * factor));
+    var f = ns / s;
+    tx = px - (px - tx) * f; ty = py - (py - ty) * f; s = ns; moved = true;
+    zoomLabel(); applyCss(); schedule(160);
+  }
+  function pan(dx, dy) { tx += dx; ty += dy; moved = true; applyCss(); schedule(140); }
+
+  // ── input ──
+  wrap.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    var r = wrap.getBoundingClientRect(), d = e.deltaY;
+    if (e.deltaMode === 1) d *= 16; else if (e.deltaMode === 2) d *= 400;
+    zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-d * 0.0015));
+  }, { passive: false });
+
+  var ptrs = {}, lastDist = 0, lastMx = 0, lastMy = 0;
+  function ptrList() { return Object.keys(ptrs).map(function (k) { return ptrs[k]; }); }
+  wrap.addEventListener("pointerdown", function (e) {
+    if (wrap.setPointerCapture) { try { wrap.setPointerCapture(e.pointerId); } catch (x) {} }
+    ptrs[e.pointerId] = { x: e.clientX, y: e.clientY }; lastDist = 0; wrap.classList.add("drag");
+  });
+  wrap.addEventListener("pointermove", function (e) {
+    var p = ptrs[e.pointerId]; if (!p) return;
+    var px = p.x, py = p.y; p.x = e.clientX; p.y = e.clientY;
+    var l = ptrList();
+    if (l.length === 1) { pan(p.x - px, p.y - py); }
+    else if (l.length === 2) {
+      var r = wrap.getBoundingClientRect(), a = l[0], b = l[1];
+      var dist = Math.hypot(a.x - b.x, a.y - b.y);
+      var mx = (a.x + b.x) / 2 - r.left, my = (a.y + b.y) / 2 - r.top;
+      if (lastDist) { pan(mx - lastMx, my - lastMy); zoomAt(mx, my, dist / lastDist); }
+      lastDist = dist; lastMx = mx; lastMy = my;
+    }
+  });
+  function endPtr(e) {
+    delete ptrs[e.pointerId]; lastDist = 0;
+    if (!Object.keys(ptrs).length) wrap.classList.remove("drag");
+  }
+  wrap.addEventListener("pointerup", endPtr);
+  wrap.addEventListener("pointercancel", endPtr);
+  wrap.addEventListener("dblclick", function (e) {
+    var r = wrap.getBoundingClientRect(); zoomAt(e.clientX - r.left, e.clientY - r.top, 2);
+  });
+  $("zin").onclick  = function () { zoomAt(W / 2, H / 2, 1.5); };
+  $("zout").onclick = function () { zoomAt(W / 2, H / 2, 1 / 1.5); };
+  $("fit").onclick  = fit;
+
+  function onResize() {
+    var ow = W, oh = H;
+    if (wrap.clientWidth === ow && wrap.clientHeight === oh) return;
+    if (!src || !moved) { fit(); return; }          // untouched: just re-fit
+    var cx = (W / 2 - tx) / s, cy = (H / 2 - ty) / s;
+    measure();
+    if (!W || !H) return;
+    tx = W / 2 - cx * s; ty = H / 2 - cy * s; rs = s; rtx = tx; rty = ty;
+    applyCss(); schedule(0);
+  }
+  window.addEventListener("resize", onResize);
+  if (window.ResizeObserver) new ResizeObserver(onResize).observe(wrap);
+
+  // ── sources ──
+  function bytes() {
+    var bin = atob($("payload").textContent.trim()), a = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+    return a;
+  }
+  function fail(err) { showMsg("This file could not be opened: " + ((err && err.message) || err), true); }
+
+  function openPdf() {
+    if (window.__libFailed || typeof pdfjsLib === "undefined") {
+      showMsg("The PDF viewer library could not be loaded. It is fetched from cdn.jsdelivr.net, " +
+              "so this device must be able to reach it. Use the download button under the viewer " +
+              "to open the file directly.", true);
+      return;
+    }
+    pdfjsLib.GlobalWorkerOptions.workerSrc = CFG.workerSrc;
+    // isEvalSupported:false is pdf.js's mitigation for CVE-2024-4367 (affects this version).
+    pdfjsLib.getDocument({ data: bytes(), isEvalSupported: false }).promise.then(function (doc) {
+      var total = doc.numPages, cur = 1;
+      function show(n) {
+        doc.getPage(n).then(function (page) {
+          var v = page.getViewport({ scale: 1 });
+          src = {
+            w: v.width, h: v.height,
+            render: function (canvas, sc, x, y, d) {
+              var t = page.render({
+                canvasContext: canvas.getContext("2d"),
+                viewport: page.getViewport({ scale: sc * d }),
+                transform: [1, 0, 0, 1, x * d, y * d],       // pan, in device pixels
+                background: "#ffffff"
+              });
+              return { promise: t.promise, cancel: function () { t.cancel(); } };
+            }
+          };
+          cur = n;
+          $("pg").textContent = "Page " + cur + " / " + total;
+          $("prev").disabled = cur <= 1; $("next").disabled = cur >= total;
+          fit();
+        }, fail);
+      }
+      if (total > 1) {
+        $("pager").style.display = "inline";
+        $("prev").onclick = function () { if (cur > 1) show(cur - 1); };
+        $("next").onclick = function () { if (cur < total) show(cur + 1); };
+      }
+      show(1);
+    }, fail);
+  }
+
+  function openImage() {
+    var url = URL.createObjectURL(new Blob([bytes()], { type: CFG.mime }));
+    var img = new Image();
+    img.onload = function () {
+      src = {
+        w: img.naturalWidth, h: img.naturalHeight,
+        render: function (canvas, sc, x, y, d) {
+          var g = canvas.getContext("2d");
+          g.fillStyle = "#ffffff"; g.fillRect(0, 0, canvas.width, canvas.height);
+          g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+          g.setTransform(sc * d, 0, 0, sc * d, x * d, y * d);
+          g.drawImage(img, 0, 0);
+          return { promise: Promise.resolve(), cancel: function () {} };
+        }
+      };
+      fit();
+    };
+    img.onerror = function () { showMsg("This image could not be displayed.", true); };
+    img.src = url;
+  }
+
+  measure();
+  try { if (CFG.kind === "pdf") openPdf(); else openImage(); } catch (e) { fail(e); }
+})();
+</script>
+</body></html>
+"""
+
+
+def build_drawing_viewer_html(kind: str, data: bytes, mime: str) -> str:
+    """The self-contained viewer page for one PDF or image."""
+    cfg = {"kind": kind, "mime": mime,
+           "workerSrc": PDFJS_BASE + "pdf.worker.min.js", "maxZoom": 300}
+    library = (f'<script src="{PDFJS_BASE}pdf.min.js" '
+               f'onerror="window.__libFailed=true"></script>' if kind == "pdf" else "")
+    return (_DRAWING_VIEWER_HTML
+            .replace("__LIBRARY_TAG__", library)
+            .replace("__CFG__", json.dumps(cfg).replace("</", "<\\/"))
+            .replace("__B64__", _base64.b64encode(data).decode("ascii")))
+
+
+def show_html_viewer(html: str, height: int) -> None:
+    """Show a page in an iframe. st.components.v1.html is deprecated in newer
+    Streamlit in favour of st.iframe, so use that when it exists."""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        import streamlit.components.v1 as _components
+        _components.html(html, height=height, scrolling=False)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PROJECT CALENDARS
+# One calendar per project, stored in p6_project_settings.json:
+#   settings[project]["calendar"] = {
+#       "name":          str,
+#       "hours_per_day": float,
+#       "work_days":     [0..6]    Python weekday numbers, Monday = 0
+#       "exceptions":    [{"date": "YYYY-MM-DD", "working": bool, "note": str}]
+#   }
+# An exception overrides the weekly pattern for that one date: working=False is
+# a holiday / shutdown, working=True is an extra day worked (e.g. a Saturday).
+#
+# A project with no saved calendar uses DEFAULT_CALENDAR (Monday-Friday, 8 h,
+# no exceptions), which reproduces the app's original behaviour exactly.
+# ══════════════════════════════════════════════════════════════════════════════
+
+from datetime import timedelta as _timedelta
+
+WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday",
+                 "Friday", "Saturday", "Sunday"]
+
+DEFAULT_CALENDAR = {
+    "name":          "Standard (Mon–Fri)",
+    "hours_per_day": 8.0,
+    "work_days":     [0, 1, 2, 3, 4],
+    "exceptions":    [],
+}
+_DEFAULT_SETS = (frozenset({0, 1, 2, 3, 4}), frozenset(), frozenset())
+
+# Legacy global list of non-working dates, applied to every project.
 HOLIDAYS: set[date] = set()   # add dates here when needed, e.g. date(2026,1,1)
 
-def working_days_between(start: date, end: date) -> int:
-    """Count working days (Mon–Fri, excluding HOLIDAYS) from start up to but not
-    including end.  Returns 0 if end <= start."""
-    from datetime import timedelta as _td
+# The calendar of the project currently selected in the sidebar. It is set once
+# per script run (Streamlit re-executes the script on every interaction, and
+# each run has its own copy of module globals), so date maths anywhere in the
+# run that doesn't pass a calendar explicitly uses the selected project's one.
+_ACTIVE_CALENDAR: dict | None = None
+
+
+def normalise_calendar(raw) -> dict:
+    """
+    Return a clean calendar dict with lookup sets cached under "_sets".
+    Anything missing or unusable falls back to DEFAULT_CALENDAR values, and a
+    calendar with no working days at all is repaired so date loops can't hang.
+    """
+    cal = {
+        "name":          DEFAULT_CALENDAR["name"],
+        "hours_per_day": DEFAULT_CALENDAR["hours_per_day"],
+        "work_days":     list(DEFAULT_CALENDAR["work_days"]),
+        "exceptions":    [],
+    }
+    if isinstance(raw, dict):
+        name = str(raw.get("name") or "").strip()
+        if name:
+            cal["name"] = name
+        try:
+            hours = float(raw.get("hours_per_day"))
+            if 0 < hours <= 24:
+                cal["hours_per_day"] = hours
+        except (TypeError, ValueError):
+            pass
+        if isinstance(raw.get("work_days"), list):
+            days = []
+            for d in raw["work_days"]:
+                try:
+                    di = int(d)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= di <= 6 and di not in days:
+                    days.append(di)
+            cal["work_days"] = sorted(days)
+        by_date = {}
+        for ex in raw.get("exceptions") or []:
+            if not isinstance(ex, dict):
+                continue
+            try:
+                d = date.fromisoformat(str(ex.get("date"))[:10])
+            except ValueError:
+                continue
+            note = ex.get("note")
+            by_date[d] = {
+                "date":    d.isoformat(),
+                "working": bool(ex.get("working", False)),
+                "note":    "" if note is None else str(note).strip(),
+            }
+        cal["exceptions"] = [by_date[d] for d in sorted(by_date)]
+
+    off = {date.fromisoformat(e["date"]) for e in cal["exceptions"] if not e["working"]}
+    on  = {date.fromisoformat(e["date"]) for e in cal["exceptions"] if e["working"]}
+    if not cal["work_days"] and not on:
+        cal["work_days"] = list(DEFAULT_CALENDAR["work_days"])
+    cal["_sets"] = (frozenset(cal["work_days"]), frozenset(off), frozenset(on))
+    return cal
+
+
+def get_calendar(project: str) -> dict:
+    """The project's calendar, or the default Mon–Fri calendar if none is saved."""
+    raw = load_project_settings().get(project, {}).get("calendar") if project else None
+    return normalise_calendar(raw)
+
+
+def set_calendar(project: str, cal: dict | None) -> None:
+    """Save the project's calendar. Passing None removes it (back to default)."""
+    settings = load_project_settings()
+    if cal is None:
+        settings.get(project, {}).pop("calendar", None)
+    else:
+        clean = normalise_calendar(cal)
+        settings.setdefault(project, {})["calendar"] = {
+            k: v for k, v in clean.items() if not k.startswith("_")
+        }
+    save_project_settings(settings)
+
+
+def _cal_sets(cal):
+    """(working weekdays, non-working dates, extra working dates) for a calendar."""
+    if cal is None:
+        cal = _ACTIVE_CALENDAR
+    if not cal:
+        return _DEFAULT_SETS
+    sets = cal.get("_sets")
+    if sets is None:
+        sets = normalise_calendar(cal)["_sets"]
+    return sets
+
+
+def _is_wd(d: date, weekdays, off, on) -> bool:
+    if d in on:
+        return True
+    if d in off or d in HOLIDAYS:
+        return False
+    return d.weekday() in weekdays
+
+
+def is_working_day(d: date, cal=None) -> bool:
+    weekdays, off, on = _cal_sets(cal)
+    return _is_wd(d, weekdays, off, on)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# WORKING DAYS & DURATION CALCULATIONS
+# All take an optional calendar; without one they use the selected project's.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def working_days_between(start: date, end: date, cal=None) -> int:
+    """Count working days from start up to but not including end.
+    Returns 0 if end <= start."""
     if end <= start:
         return 0
+    weekdays, off, on = _cal_sets(cal)
     total = 0
     cur   = start
     while cur < end:
-        if cur.weekday() < 5 and cur not in HOLIDAYS:
+        if _is_wd(cur, weekdays, off, on):
             total += 1
-        cur += _td(days=1)
+        cur += _timedelta(days=1)
     return total
 
-def _add_working_days(start: date, days: int) -> date:
+def _add_working_days(start: date, days: int, cal=None) -> date:
     """Return the date that is `days` working days after start."""
     if days <= 0:
         return start
+    weekdays, off, on = _cal_sets(cal)
     cur   = start
     added = 0
-    while added < days:
-        cur = date.fromordinal(cur.toordinal() + 1)
-        if cur.weekday() < 5 and cur not in HOLIDAYS:
+    # Safety cap so a calendar with almost no working days can never loop forever.
+    for _ in range(days * 14 + 4000):
+        cur += _timedelta(days=1)
+        if _is_wd(cur, weekdays, off, on):
             added += 1
+            if added >= days:
+                break
     return cur
 
-def expected_finish_date(report_date: date, remaining_dur: str) -> date | None:
+def expected_finish_date(report_date: date, remaining_dur: str, cal=None) -> date | None:
     """Calculate expected finish = report_date + remaining working days."""
     try:
         days = int(float(remaining_dur))
@@ -1182,10 +2484,10 @@ def expected_finish_date(report_date: date, remaining_dur: str) -> date | None:
         return None
     if days < 0:
         return None
-    return _add_working_days(report_date, days)
+    return _add_working_days(report_date, days, cal)
 
 def calc_duration_pct(actual_start_iso: str, expected_finish: date,
-                      report_date: date) -> int | None:
+                      report_date: date, cal=None) -> int | None:
     """
     Duration % complete = working days elapsed / total working days * 100.
     Elapsed = actual_start → report_date
@@ -1200,31 +2502,33 @@ def calc_duration_pct(actual_start_iso: str, expected_finish: date,
     if report_date <= start_d or expected_finish <= start_d:
         return None
     # Include the report date itself in elapsed (count up to day after)
-    from datetime import timedelta as _td
-    elapsed = working_days_between(start_d, report_date + _td(days=1))
-    total   = working_days_between(start_d, expected_finish + _td(days=1))
+    elapsed = working_days_between(start_d, report_date + _timedelta(days=1), cal)
+    total   = working_days_between(start_d, expected_finish + _timedelta(days=1), cal)
     if total == 0:
         return None
     pct = min(99, int(elapsed / total * 100))
     return pct
 
 def recalculate_project(entries: list[dict], project: str,
-                        report_date: date) -> tuple[list[dict], int]:
+                        report_date: date, cal=None) -> tuple[list[dict], int]:
     """
-    Recalculate duration % complete for all In Progress activities in project.
+    Recalculate duration % complete for all In Progress activities in project,
+    using the project's calendar unless one is passed.
     Only updates pct_complete — all other fields are unchanged.
     Returns (entries, count_updated).
     """
+    if cal is None:
+        cal = get_calendar(project)
     updated = 0
     for entry in entries:
         if entry.get("activity_status") != "In Progress":
             continue
         if get_project_from_wbs(entry.get("wbs_id","")) != project:
             continue
-        ef = expected_finish_date(report_date, entry.get("remaining_dur",""))
+        ef = expected_finish_date(report_date, entry.get("remaining_dur",""), cal)
         if ef is None:
             continue
-        pct = calc_duration_pct(entry.get("actual_start",""), ef, report_date)
+        pct = calc_duration_pct(entry.get("actual_start",""), ef, report_date, cal)
         if pct is not None:
             entry["pct_complete"] = str(pct)
             updated += 1
@@ -1544,6 +2848,78 @@ if "authenticated" not in st.session_state:
                               "display_name": "", "role": ""})
 
 if not st.session_state.authenticated:
+    # ── Web App Manifest + PWA install support ────────────────────────────
+    st.markdown("""
+    <link rel="manifest" href="data:application/json,{
+      \"name\": \"P6 Asbuilt Collector\",
+      \"short_name\": \"P6 Asbuilt\",
+      \"start_url\": \"/\",
+      \"display\": \"standalone\",
+      \"background_color\": \"#f8f9fb\",
+      \"theme_color\": \"#1C3557\",
+      \"icons\": [{\"src\":\"https://cdn.jsdelivr.net/npm/emoji-datasource-twitter@15.0.0/img/twitter/64/1f3d7-fe0f.png\",\"sizes\":\"64x64\",\"type\":\"image/png\"}]
+    }">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="P6 Asbuilt">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#1C3557">
+    <script>
+    let deferredPrompt;
+    window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredPrompt = e;
+        const btn = document.getElementById('pwa-install-btn');
+        if (btn) btn.style.display = 'block';
+    });
+    function installPWA() {
+        if (deferredPrompt) {
+            deferredPrompt.prompt();
+            deferredPrompt.userChoice.then(() => { deferredPrompt = null; });
+        } else {
+            document.getElementById('pwa-fallback').style.display = 'block';
+        }
+    }
+    window.addEventListener('appinstalled', () => {
+        document.getElementById('pwa-install-btn').style.display = 'none';
+    });
+    </script>
+    <style>
+    #pwa-install-btn {
+        display: none;
+        margin: 8px auto;
+        padding: 10px 24px;
+        background: #1C3557;
+        color: white;
+        border: none;
+        border-radius: 8px;
+        font-size: 15px;
+        cursor: pointer;
+        width: 100%;
+    }
+    #pwa-install-btn:hover { background: #2d5080; }
+    #pwa-fallback {
+        display: none;
+        margin-top: 8px;
+        font-size: 13px;
+        color: #475569;
+        text-align: left;
+        line-height: 1.6;
+    }
+    </style>
+    <div style="text-align:center">
+      <button id="pwa-install-btn" onclick="installPWA()">
+        ⬇️ Install Desktop / Mobile App
+      </button>
+      <div id="pwa-fallback">
+        <strong>To install manually:</strong><br>
+        <b>Chrome/Edge (Desktop):</b> Click the install icon ⊕ in the address bar<br>
+        <b>Chrome (Android):</b> Menu → Add to Home Screen<br>
+        <b>Safari (iPhone/iPad):</b> Share → Add to Home Screen
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
     st.title("P6 Asbuilt Collector")
     st.caption("Sign in to continue")
     st.divider()
@@ -1610,7 +2986,10 @@ with st.sidebar:
     )
     if _eff_role != st.session_state.get("role", ""):
         st.session_state["role"] = _eff_role
-    if _sel_project != _prev_project:
+    # The "— No projects —" placeholder is not a real project. Without this
+    # exclusion a user who can access no project reruns forever, because the
+    # stored selection is "" while the selectbox always returns the placeholder.
+    if _sel_project != _prev_project and _sel_project != "— No projects —":
         st.rerun()
 
     # ── Report Date (per-project) ──────────────────────────────────────────
@@ -1676,7 +3055,7 @@ with st.sidebar:
                 data=_exe_f,
                 file_name="P6 Asbuilt.exe",
                 mime="application/octet-stream",
-                use_container_width=True,
+                width='stretch',
                 help="Download the desktop launcher — opens the app without a browser.",
             )
 
@@ -1694,6 +3073,11 @@ st.session_state["selected_project"] = st.selectbox(
     key="title_project_select",
 )
 _sel_project = st.session_state["selected_project"]
+
+# Calendar of the selected project. Working-day maths in every tab below uses
+# it unless a function is handed a specific calendar.
+_ACTIVE_CALENDAR = get_calendar(_sel_project)
+
 st.divider()
 logo=Path("Tricertus_logo.jpg")
 st.logo(logo,size="large")
@@ -1701,11 +3085,13 @@ st.logo(logo,size="large")
 TAB_DEFS = [
     ("📋  View All Entries",  "view"),
     ("📝  Add New Activity",  "submit"),
-    ("📤  Import from Excel", "import"),
-    ("📥  Export to Excel",   "export"),
+    ("📥  Import to App", "import"),
+    ("📤  Export from App",   "export"),
     ("📸  Photo Log",         "photos"),
     ("⚙️  Settings",          "settings"),
     (" Site Walk",         "sitewalk"),
+    ("🔗  Logic Chain",      "logic"),
+    ("🗺️  Site Map",         "sitemap"),
 ]
 _sw_username = st.session_state.get("username", "")
 _sw_role     = st.session_state.get("role", "")
@@ -1732,9 +3118,11 @@ tab_index = {perm: tab_objs[i] for i, (_, perm) in enumerate(visible)}
 # ══════════════════════════════════════════════════════════════════════════════
 
 def build_gantt_svg(activities: list[dict], report_date=None,
-                    title: str = "") -> str:
+                    title: str = "", cal=None) -> str:
     """
     Build a Gantt chart SVG string from a list of activity dicts.
+    cal is the project calendar used to turn remaining durations into end
+    dates (the selected project's calendar if omitted).
     Each dict needs: activity_id, activity_name, activity_status,
                      actual_start, actual_finish, predicted_start,
                      remaining_dur
@@ -1763,14 +3151,14 @@ def build_gantt_svg(activities: list[dict], report_date=None,
             start = rpt
             try:    rem = int(float(act.get("remaining_dur","0") or 0))
             except: rem = 0
-            end = _add_working_days(rpt, rem)
+            end = _add_working_days(rpt, rem, cal)
         elif status == "Not Started":
             p = iso_to_dt(act.get("predicted_start",""))
             if p:
                 start = p.date()
                 try:    rem = int(float(act.get("remaining_dur","0") or 0))
                 except: rem = 0
-                end = _add_working_days(start, rem)
+                end = _add_working_days(start, rem, cal)
         if start and end and end >= start:
             bars.append({
                 "aid":    act.get("activity_id",""),
@@ -2426,38 +3814,116 @@ if "import" in tab_index:
         if _sel_project:
             st.info(f"Importing into project: **{_sel_project}**", icon="📁")
 
-        st.subheader("Import from Excel")
+        st.subheader("Import to App")
 
         import_mode = st.radio(
             "Source format",
-            options=["Primavera P6 Export", "Microsoft Project Export"],
+            options=["Primavera P6 Export", "Microsoft Project Export",
+                     "P6 Logic (TASKPRED)", XER_MODE],
             horizontal=True,
             key="import_mode",
         )
 
         if import_mode == "Primavera P6 Export":
             st.caption("Upload a P6-format XLSX (TASK sheet). Conflicts matched by Activity ID.")
-        else:
+        elif import_mode == "Microsoft Project Export":
             st.caption(
                 "Upload a Microsoft Project XLSX export. "
                 "Activities are matched to stored entries by **Name + WBS**. "
                 "MS Project WBS codes are compared after stripping the P6 project prefix."
             )
+        elif import_mode == XER_MODE:
+            st.caption(
+                "Upload a P6 **XER** export. One file brings in the activities with their "
+                "as-built progress, the logic, and a calendar, for each project in it. "
+                "Activities go through the usual conflict review below."
+            )
+        else:
+            st.caption(
+                "Upload a P6 Excel export containing the **TASKPRED** sheet. "
+                "Relationships are stored separately to activities and linked by Activity ID and project."
+            )
 
-        uploaded = st.file_uploader("Choose an Excel file", type=["xlsx", "xls"], key="import_file")
+        if import_mode == XER_MODE:
+            uploaded = st.file_uploader("Choose an XER file", type=["xer"], key="import_file_xer")
+        else:
+            uploaded = st.file_uploader("Choose an Excel file", type=["xlsx", "xls"], key="import_file")
 
         if uploaded:
             file_bytes = uploaded.read()
-            with st.spinner("Reading Excel file..."):
-                if import_mode == "Primavera P6 Export":
-                    imported_rows, warnings_list = read_p6_excel(file_bytes)
-                else:
-                    imported_rows, warnings_list = read_msp_excel(file_bytes)
+
+            # ── P6 Logic import ───────────────────────────────────────────────
+            if import_mode == "P6 Logic (TASKPRED)":
+                with st.spinner("Reading TASKPRED sheet..."):
+                    _logic_records, _logic_warns = read_p6_logic(file_bytes, _sel_project)
+                for w in _logic_warns:
+                    st.warning(w)
+                if _logic_records:
+                    st.success(
+                        f"Found **{len(_logic_records)}** relationships "
+                        f"for project **{_sel_project or '(all)'}**."
+                    )
+                    # Preview table
+                    import pandas as _lpd
+                    st.dataframe(
+                        _lpd.DataFrame(_logic_records)[
+                            ["driver","constrained","type","lag","project"]
+                        ].rename(columns={
+                            "driver":      "Predecessor",
+                            "constrained": "Successor",
+                            "type":        "Type",
+                            "lag":         "Lag (days)",
+                            "project":     "Project",
+                        }),
+                        width='stretch',
+                        hide_index=True,
+                    )
+                    if st.button("✅  Confirm Logic Import", type="primary",
+                                 key="logic_import_confirm"):
+                        existing_logic = load_logic()
+                        # Remove existing relationships for this project first
+                        existing_logic = [
+                            r for r in existing_logic
+                            if r.get("project") != _sel_project
+                        ]
+                        existing_logic.extend(_logic_records)
+                        save_logic(existing_logic)
+                        st.success(
+                            f"✅ {len(_logic_records)} relationships imported "
+                            f"for **{_sel_project}**."
+                        )
+                        st.rerun()
+                elif not _logic_warns:
+                    st.info("No relationships found in TASKPRED sheet.")
+                st.stop()
+
+            _xer_plan = None
+            if import_mode == XER_MODE:
+                imported_rows, warnings_list, _xer_plan = xer_import_ui(
+                    file_bytes, st.session_state.get("username", ""))
+            else:
+                with st.spinner("Reading Excel file..."):
+                    if import_mode == "Primavera P6 Export":
+                        imported_rows, warnings_list = read_p6_excel(file_bytes)
+                    else:
+                        imported_rows, warnings_list = read_msp_excel(file_bytes)
 
             for w in warnings_list:
                 st.warning(w)
 
-            if not imported_rows:
+            if not imported_rows and import_mode == XER_MODE:
+                # Nothing to put through activity review: logic and/or calendar only
+                if _xer_plan and (_xer_plan["logic"] or _xer_plan["calendars"]
+                                  or _xer_plan["report_dates"]):
+                    st.divider()
+                    if st.button("✅  Confirm Import", type="primary", key="xer_confirm_extras"):
+                        _msgs = apply_xer_extras(_xer_plan, st.session_state.get("username", ""))
+                        st.toast("Import complete: " + "; ".join(_msgs))
+                        st.rerun()
+                elif _xer_plan is not None:
+                    st.info("Nothing is selected to import. Tick at least one part above.")
+
+            elif not imported_rows:
                 st.error("No valid rows found. Check the file format and column headers.")
 
             elif import_mode == "Microsoft Project Export":
@@ -2986,6 +4452,7 @@ if "import" in tab_index:
 
                 if st.button("✅  Confirm Import", type="primary"):
                     entries = load_entries()
+                    _before_projs = set(get_all_projects(entries))
                     added = overwritten = skipped = 0
 
                     for row in clean:
@@ -3025,10 +4492,18 @@ if "import" in tab_index:
                             skipped += 1
 
                     save_entries(entries)
+                    # A project created by this import is assigned to whoever imported it
+                    auto_assign_new_projects(
+                        st.session_state.get("username", ""), _before_projs, entries)
                     msg = f"Import complete: **{added}** added"
                     if overwritten: msg += f", **{overwritten}** overwritten"
                     if skipped:     msg += f", **{skipped}** skipped"
+                    if import_mode == XER_MODE and _xer_plan:
+                        _extra = apply_xer_extras(_xer_plan, st.session_state.get("username", ""))
+                        if _extra:
+                            msg += "; " + "; ".join(_extra)
                     st.success(msg)
+                    st.toast(msg.replace("**", ""))     # the rerun below would hide st.success
                     st.rerun()
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3659,11 +5134,14 @@ if "settings" in tab_index:
                                     # After = current with proposed edits merged
                                     _after_acts.append({**_cur, **_prop})
 
+                                _cal_apr = get_calendar(notif.get("project",""))
                                 _svg_before = build_gantt_svg(
-                                    _before_acts, _rpt_dt_apr, title="Before"
+                                    _before_acts, _rpt_dt_apr, title="Before",
+                                    cal=_cal_apr,
                                 )
                                 _svg_after  = build_gantt_svg(
-                                    _after_acts,  _rpt_dt_apr, title="After"
+                                    _after_acts,  _rpt_dt_apr, title="After",
+                                    cal=_cal_apr,
                                 )
                                 _gc1, _gc2 = st.columns(2)
                                 with _gc1:
@@ -3697,7 +5175,7 @@ if "settings" in tab_index:
                             _edited_df = st.data_editor(
                                 _pd.DataFrame(_tbl_rows),
                                 key=f"apr_table_{notif['id']}",
-                                use_container_width=True,
+                                width='stretch',
                                 hide_index=True,
                                 column_config={
                                     "Activity ID":      st.column_config.TextColumn(disabled=True),
@@ -3731,7 +5209,7 @@ if "settings" in tab_index:
                         with _ab1:
                             if st.button("✅ Approve & Apply",
                                          key=f"apr_approve_{notif['id']}",
-                                         type="primary", use_container_width=True):
+                                         type="primary", width='stretch'):
                                 # Write approved edits to entries
                                 _all_e = load_entries()
                                 _idx_map = {
@@ -3759,7 +5237,7 @@ if "settings" in tab_index:
                         with _ab2:
                             if st.button("❌ Reject",
                                          key=f"apr_reject_{notif['id']}",
-                                         use_container_width=True):
+                                         width='stretch'):
                                 st.session_state[f"rejecting_{notif['id']}"] = True
 
                         if st.session_state.get(f"rejecting_{notif['id']}"):
@@ -3820,7 +5298,7 @@ if "settings" in tab_index:
                         if notif.get("rows"):
                             st.dataframe(
                                 _pd.DataFrame(notif["rows"]),
-                                use_container_width=True,
+                                width='stretch',
                                 hide_index=True,
                             )
                         # Attachment download buttons
@@ -3893,19 +5371,19 @@ if "settings" in tab_index:
                 _oc1.write(f"{_oi+1}. {_perm_to_label.get(_perm, _perm)}")
                 with _oc2:
                     if _oi > 0 and st.button("↑", key=f"tab_up_{_perm}",
-                                              use_container_width=True):
+                                              width='stretch'):
                         _display_order.insert(_oi-1, _display_order.pop(_oi))
                         save_tab_order(_display_order)
                         st.rerun()
                 with _oc3:
                     if _oi < len(_display_order)-1 and st.button(
-                            "↓", key=f"tab_dn_{_perm}", use_container_width=True):
+                            "↓", key=f"tab_dn_{_perm}", width='stretch'):
                         _display_order.insert(_oi+1, _display_order.pop(_oi))
                         save_tab_order(_display_order)
                         st.rerun()
                 with _oc4:
                     if st.button("⊙", key=f"tab_first_{_perm}",
-                                 use_container_width=True, help="Move to first"):
+                                 width='stretch', help="Move to first"):
                         _display_order.insert(0, _display_order.pop(_oi))
                         save_tab_order(_display_order)
                         st.rerun()
@@ -3933,12 +5411,15 @@ if "settings" in tab_index:
             "sitewalk": " Site Walk",
             "view":     "📋 View All Entries",
             "submit":   "📝 Submit / Update",
-            "import":   "📤 Import from Excel",
-            "export":   "📥 Export to Excel",
+            "import":   "📥 Import to App",
+            "export":   "📤 Export from App",
             "photos":   "📸 Photo Log",
             "settings": "⚙️ Settings",
+            "logic":    "🔗 Logic Chain",
+            "sitemap":  "🗺️ Site Map",
         }
-        _PERM_ORDER = ["view","submit","import","export","photos","settings","sitewalk"]
+        _PERM_ORDER = ["view","submit","import","export","photos","settings","sitewalk",
+                       "logic","sitemap"]
 
         # Role defaults
         with st.expander("Role defaults", expanded=False):
@@ -4028,6 +5509,154 @@ if "settings" in tab_index:
                 st.write(f"- **{_proj}:** {_rd_str}")
 
         st.divider()
+
+        # ── Project Calendar ──────────────────────────────────────────────
+        st.markdown("### Project Calendar")
+        _pc_proj = st.session_state.get("selected_project", "")
+        if not _pc_proj or _pc_proj == "— No projects —":
+            st.info("Select a project in the sidebar to manage its calendar.")
+        else:
+            import pandas as _pc_pd
+            # The version number is part of every widget key below, so bumping it
+            # after a save / import / reset rebuilds the widgets from stored data.
+            _pc_ver   = st.session_state.get(f"cal_ver_{_pc_proj}", 0)
+            _pc_cur   = get_calendar(_pc_proj)
+            _pc_saved = "calendar" in load_project_settings().get(_pc_proj, {})
+
+            st.write(
+                f"Sets which days count as working days for **{_pc_proj}** when "
+                "calculating expected finish, duration % complete and the Gantt "
+                "charts. Each project has one calendar."
+            )
+            st.caption(
+                f"Currently using: **{_pc_cur['name']}**"
+                + ("" if _pc_saved else
+                   " — the default, as no calendar is saved for this project")
+            )
+            st.caption(
+                "Check: 10 working days from today ends on "
+                f"**{_add_working_days(date.today(), 10, _pc_cur).strftime('%A %d/%m/%Y')}**."
+            )
+
+            _pc_recalc = st.checkbox(
+                "After saving, also recalculate duration % complete "
+                "for In Progress activities (overwrites their current %)",
+                value=False, key=f"pc_recalc_{_pc_proj}_{_pc_ver}",
+                help="In Progress percentages are already recalculated whenever the "
+                     "report date changes or the project is opened in a new "
+                     "session. Tick this to do it right now.",
+            )
+
+            def _pc_finish(message: str) -> None:
+                """Optionally recalculate, bump the widget version, and refresh."""
+                if _pc_recalc:
+                    _rd = get_report_date(_pc_proj)
+                    if _rd:
+                        _es = load_entries()
+                        _es, _n = recalculate_project(
+                            _es, _pc_proj, _rd, get_calendar(_pc_proj))
+                        if _n:
+                            save_entries(_es)
+                        message += f" {_n} activities recalculated."
+                    else:
+                        message += " No report date is set, so nothing was recalculated."
+                st.session_state[f"cal_ver_{_pc_proj}"] = _pc_ver + 1
+                st.toast(message)
+                st.rerun()
+
+            # ── Manual editing ───────────────────────────────────────────
+            _pc_name = st.text_input(
+                "Calendar name", value=_pc_cur["name"],
+                key=f"pc_name_{_pc_proj}_{_pc_ver}",
+            ).strip()
+            _pc_hours = st.number_input(
+                "Hours per day", min_value=1.0, max_value=24.0, step=0.5,
+                value=float(_pc_cur["hours_per_day"]),
+                key=f"pc_hours_{_pc_proj}_{_pc_ver}",
+                help="Stored with the calendar. Durations "
+                     "in this app are held in days, so it doesn't change any "
+                     "calculation yet.",
+            )
+            _pc_days = st.multiselect(
+                "Working days", options=WEEKDAY_NAMES,
+                default=[WEEKDAY_NAMES[d] for d in _pc_cur["work_days"]],
+                key=f"pc_days_{_pc_proj}_{_pc_ver}",
+            )
+            st.write("**Exceptions** — dates that differ from the weekly pattern")
+            st.caption(
+                "Non-working: a holiday or shutdown. Working: an extra day worked, "
+                "such as a Saturday. Add rows at the bottom of the table."
+            )
+            _pc_types = ["Non-working (holiday)", "Working (extra day)"]
+            _pc_df = _pc_pd.DataFrame(
+                [{"Date": date.fromisoformat(e["date"]),
+                  "Type": _pc_types[1] if e["working"] else _pc_types[0],
+                  "Note": e.get("note", "")}
+                 for e in _pc_cur["exceptions"]],
+                columns=["Date", "Type", "Note"],
+            )
+            _pc_edit = st.data_editor(
+                _pc_df, num_rows="dynamic", hide_index=True,
+                key=f"pc_exc_{_pc_proj}_{_pc_ver}",
+                column_config={
+                    "Date": st.column_config.DateColumn(
+                        "Date", format="DD/MM/YYYY", required=True),
+                    "Type": st.column_config.SelectboxColumn(
+                        "Type", options=_pc_types, required=True),
+                    "Note": st.column_config.TextColumn("Note"),
+                },
+            )
+
+            if not _pc_days:
+                st.error("Select at least one working day.")
+
+            _pc_b1, _pc_b2, _ = st.columns([1, 1, 2])
+            with _pc_b1:
+                if st.button("💾  Save calendar", type="primary",
+                             disabled=not _pc_days,
+                             key=f"pc_save_{_pc_proj}_{_pc_ver}"):
+                    _pc_exc, _pc_dupes = {}, 0
+                    for _, _r in _pc_edit.iterrows():
+                        _d = _r.get("Date")
+                        if _d is None or _pc_pd.isna(_d):
+                            continue                       # blank row
+                        try:
+                            if isinstance(_d, str):
+                                _d = date.fromisoformat(_d[:10])
+                            elif hasattr(_d, "date") and callable(_d.date):
+                                _d = _d.date()
+                        except ValueError:
+                            continue
+                        _type = _r.get("Type")
+                        _note = _r.get("Note")
+                        if _d.isoformat() in _pc_exc:
+                            _pc_dupes += 1
+                        _pc_exc[_d.isoformat()] = {
+                            "date":    _d.isoformat(),
+                            "working": str(_type or "").startswith("Working"),
+                            "note":    "" if _note is None or _pc_pd.isna(_note)
+                                       else str(_note).strip(),
+                        }
+                    set_calendar(_pc_proj, {
+                        "name":          _pc_name or DEFAULT_CALENDAR["name"],
+                        "hours_per_day": _pc_hours,
+                        "work_days":     [WEEKDAY_NAMES.index(n) for n in _pc_days],
+                        "exceptions":    list(_pc_exc.values()),
+                    })
+                    _pc_finish(
+                        "Calendar saved."
+                        + (f" {_pc_dupes} duplicate date(s): the last entry was kept."
+                           if _pc_dupes else "")
+                    )
+            with _pc_b2:
+                if st.button("↺  Reset to standard", disabled=not _pc_saved,
+                             key=f"pc_reset_{_pc_proj}_{_pc_ver}",
+                             help="Removes this project's calendar and goes back "
+                                  "to Monday–Friday with no exceptions."):
+                    set_calendar(_pc_proj, None)
+                    _pc_finish("Calendar reset to the standard Mon–Fri week.")
+
+        st.divider()
         # Project Access — admins and developers can manage projects they have access to
         if has_permission("manage_users"):
             st.markdown("### Project Access")
@@ -4042,16 +5671,14 @@ if "settings" in tab_index:
             _all_usernames = list(USERS.keys())
             _username_cur  = st.session_state.get("username", "")
 
-            # Only show projects this user has access to
-            
+            # Developer sees all projects; others only see their accessible ones
             if st.session_state.get("role") == "developer":
                 _manageable_projs = _all_named
-            else:                
-            
+            else:
                 _manageable_projs = [
-                p for p in _all_named
-                if user_can_access_project(_username_cur, p)
-            ]
+                    p for p in _all_named
+                    if user_can_access_project(_username_cur, p)
+                ]
 
             if not _manageable_projs:
                 st.info("No projects available to manage.")
@@ -4127,7 +5754,7 @@ if "settings" in tab_index:
                                 "project role to maintain project access management."
                             )
                         if st.button("💾  Save access", key=f"access_save_{_proj}",
-                                     disabled=(_new_allowed and not _has_manager)):
+                                     disabled=bool(_new_allowed) and not _has_manager):
                             set_allowed_users(_proj, _new_allowed)
                             set_project_roles(_proj, _new_proj_roles)
                             if _new_allowed:
@@ -4293,6 +5920,9 @@ if "settings" in tab_index:
                     del _del_proj_settings[del_proj]
                     save_project_settings(_del_proj_settings)
 
+                # Remove the project's drawings (files and records)
+                delete_project_drawings(del_proj)
+
                 # Reset sidebar project selection if it was pointing at deleted project
                 if st.session_state.get("selected_project") == del_proj:
                     st.session_state["selected_project"] = ""
@@ -4393,7 +6023,7 @@ def gantt_edit_dialog(act: dict, rpt_date, today, sw_edits: dict, sw_activities:
     col_save, col_cancel = st.columns(2)
     with col_save:
         if st.button("💾 Save", type="primary", key=f"dlg_save_{aid}",
-                     use_container_width=True):
+                     width='stretch'):
             errs = []
             if new_status in ("In Progress","Completed") and not dlg_start_dt:
                 errs.append("Actual Start is required.")
@@ -4428,7 +6058,7 @@ def gantt_edit_dialog(act: dict, rpt_date, today, sw_edits: dict, sw_activities:
                 st.rerun()
     with col_cancel:
         if st.button("✖ Cancel", key=f"dlg_cancel_{aid}",
-                     use_container_width=True):
+                     width='stretch'):
             st.session_state["sw_gantt_clicked"] = None
             st.rerun()
 
@@ -5238,3 +6868,468 @@ if "sitewalk" in tab_index:
                     for _k in ("sw_active", "sw_activities", "sw_edits"):
                         st.session_state.pop(_k, None)
                     st.rerun()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB: LOGIC CHAIN
+# Shows predecessor chains for a selected activity as scaled SVG boxes
+# connected by dependency arrows, newest at top, oldest at bottom.
+# ══════════════════════════════════════════════════════════════════════════════
+
+if "logic" in tab_index:
+    with tab_index["logic"]:
+        _sel_project = st.session_state.get("selected_project", "")
+
+        st.subheader("🔗 Logic Chain")
+        st.caption(f"Project: **{_sel_project or '—'}**")
+
+        if not _sel_project:
+            st.warning("Select a project in the sidebar first.")
+            st.stop()
+
+        _lc_entries = filter_by_project(load_entries(), _sel_project)
+        _lc_logic   = [r for r in load_logic() if r.get("project") == _sel_project]
+
+        if not _lc_logic:
+            st.info(
+                "No logic relationships found for this project. "
+                "Import a P6 TASKPRED sheet in the Import tab."
+            )
+        elif not _lc_entries:
+            st.info("No activities found for this project.")
+        else:
+            # Activity lookup by ID
+            _lc_act_map = {e["activity_id"].upper(): e for e in _lc_entries}
+
+            # Build predecessor index: activity_id -> list of {driver, type, lag}
+            _pred_index: dict[str, list[dict]] = {}
+            for _rel in _lc_logic:
+                _succ = _rel.get("constrained","").upper()
+                _pred_index.setdefault(_succ, []).append({
+                    "driver": _rel.get("driver","").upper(),
+                    "type":   _rel.get("type","FS"),
+                    "lag":    _rel.get("lag", 0),
+                })
+
+            # ── Controls ──────────────────────────────────────────────────────
+            _lc_col1, _lc_col2 = st.columns([3, 1])
+            with _lc_col1:
+                _lc_aid = st.selectbox(
+                    "Select activity",
+                    options=sorted(_lc_act_map.keys()),
+                    format_func=lambda a: (
+                        f"{a}  —  {_lc_act_map[a].get('activity_name','')}"
+                    ),
+                    key="lc_activity_select",
+                )
+            with _lc_col2:
+                _lc_depth = st.number_input(
+                    "Levels back",
+                    min_value=1, max_value=20, value=3,
+                    key="lc_depth",
+                )
+
+            _show_critical = st.toggle(
+                "🔴 Highlight Critical / Near-Critical", value=False, key="lc_critical",
+                help="Red = zero float (critical). Orange = float within the "
+                     "threshold below. Float is measured to the selected activity.",
+            )
+            _near_float = 2
+            if _show_critical:
+                _near_float = int(st.number_input(
+                    "Near-critical if float is within (working days)",
+                    min_value=0, max_value=60, value=2, step=1,
+                    key="lc_near_float",
+                ))
+
+            # ── Build chain via BFS ───────────────────────────────────────────
+            # Returns ordered list of (level, activity_id, rel_to_child)
+            # level 0 = selected activity, 1 = direct predecessors, etc.
+            def _build_chain(root_id: str, max_depth: int):
+                visited = {}   # aid -> level
+                queue   = [(root_id.upper(), 0, None)]
+                ordered = []   # (level, aid, rel)  newest levels first
+                while queue:
+                    aid, level, rel = queue.pop(0)
+                    if aid in visited:
+                        continue
+                    if level > max_depth:
+                        continue
+                    visited[aid] = level
+                    ordered.append((level, aid, rel))
+                    for pred_rel in _pred_index.get(aid, []):
+                        if pred_rel["driver"] not in visited:
+                            queue.append((pred_rel["driver"], level+1, pred_rel))
+                return ordered
+
+            _chain = _build_chain(_lc_aid, int(_lc_depth))
+
+            # ── Float (CPM) across the displayed chain ───────────────────────
+            _float_map: dict[str, int] = {}
+            _critical_aids: set[str] = set()
+            _near_aids: set[str] = set()
+            if _show_critical:
+                _node_ids = {a for _l, a, _r in _chain}
+                _cpm_dur = {}
+                for _a in _node_ids:
+                    try:
+                        _cpm_dur[_a] = max(0, int(float(
+                            _lc_act_map.get(_a, {}).get("remaining_dur", 0) or 0)))
+                    except (ValueError, TypeError):
+                        _cpm_dur[_a] = 0
+                _cpm_edges = []
+                for _succ in _node_ids:
+                    for _pr in _pred_index.get(_succ, []):
+                        if _pr["driver"] in _node_ids:
+                            try:    _lag = int(_pr.get("lag", 0) or 0)
+                            except (ValueError, TypeError): _lag = 0
+                            _cpm_edges.append(
+                                (_pr["driver"], _succ, _pr.get("type", "FS"), _lag))
+                _float_map = compute_total_float(
+                    _cpm_dur, _cpm_edges, _lc_aid.upper())
+                _critical_aids = {a for a, f in _float_map.items() if f <= 0}
+                _near_aids = {a for a, f in _float_map.items()
+                              if 0 < f <= _near_float}
+
+            if len(_chain) <= 1 and not _pred_index.get(_lc_aid.upper()):
+                st.info(f"No predecessors found for **{_lc_aid}** within {_lc_depth} level(s).")
+            else:
+                # ── SVG layout ────────────────────────────────────────────────
+                # Each level = one row, newest (level 0) at top, oldest at bottom
+                # Box width scaled to remaining_dur (min 60px, max 400px)
+                # Rows sorted by level ascending (0 at top)
+
+                _COLOURS = {
+                    "Completed":   "#16a34a",
+                    "In Progress": "#d97706",
+                    "Not Started": "#6b7280",
+                }
+                _BOX_H    = 50
+                _ROW_GAP  = 60
+                _MIN_W    = 120
+                _MAX_W    = 300
+                _COL_GAP  = 20    # horizontal gap between sibling boxes
+
+                # Group by level
+                _levels: dict[int, list] = {}
+                for lvl, aid, rel in _chain:
+                    _levels.setdefault(lvl, []).append((aid, rel))
+
+                _max_level = max(_levels.keys())
+
+                # Find max duration for scaling
+                def _dur(aid):
+                    e = _lc_act_map.get(aid, {})
+                    try:    return max(1, int(float(e.get("remaining_dur","1") or 1)))
+                    except: return 1
+
+                _all_durs = [_dur(aid) for lvl, aid, rel in _chain]
+                _max_dur  = max(_all_durs) if _all_durs else 1
+
+                def _box_w(aid):
+                    return int(_MIN_W + (_dur(aid) / _max_dur) * (_MAX_W - _MIN_W))
+
+                # Pre-calculate x position for every box based on siblings in same row
+                # SVG width expands to fit the widest row
+                _box_positions: dict[str, int] = {}   # aid -> x
+
+                _widest_row = 0
+                for lvl, lvl_acts in _levels.items():
+                    _row_total = sum(_box_w(a) for a, _ in lvl_acts) + _COL_GAP * (len(lvl_acts) - 1)
+                    _widest_row = max(_widest_row, _row_total)
+
+                _SVG_W = _widest_row + 80   # 40px margin each side
+
+                for lvl, lvl_acts in _levels.items():
+                    _row_total = sum(_box_w(a) for a, _ in lvl_acts) + _COL_GAP * (len(lvl_acts) - 1)
+                    _start_x   = (_SVG_W - _row_total) // 2
+                    _cur_x     = _start_x
+                    for _aid, _ in lvl_acts:
+                        _box_positions[_aid] = _cur_x
+                        _cur_x += _box_w(_aid) + _COL_GAP
+
+                def _box_x(aid):
+                    return _box_positions.get(aid.upper(),
+                           _box_positions.get(aid, (_SVG_W - _box_w(aid)) // 2))
+
+                def _row_y(level):
+                    return 20 + level * (_BOX_H + _ROW_GAP)
+
+                _SVG_H = (_max_level + 1) * (_BOX_H + _ROW_GAP) + 40
+
+                parts = [
+                    f'<svg xmlns="http://www.w3.org/2000/svg" '
+                    f'width="{_SVG_W}" height="{_SVG_H}" '
+                    f'style="font-family:Arial,sans-serif;background:#f8f9fb">',
+                    # Defs: arrowhead marker
+                    '<defs>'
+                    '<marker id="arrow" markerWidth="8" markerHeight="8" '
+                    'refX="6" refY="3" orient="auto">'
+                    '<path d="M0,0 L0,6 L8,3 z" fill="#64748b"/>'
+                    '</marker>'
+                    '</defs>',
+                ]
+
+                # Draw connections first (behind boxes)
+                for _lvl, _lvl_acts in _levels.items():
+                    for _aid, _rel in _lvl_acts:
+                        if _rel is None:
+                            continue
+                        # Arrow from this box top to child box bottom
+                        # child is at level _lvl - 1
+                        _child_aids = [a for a, r in _levels.get(_lvl-1, [])
+                                       if r and r.get("driver","").upper() == _aid]
+                        if not _child_aids:
+                            # fallback: draw to any activity at level _lvl-1
+                            _child_aids = [a for a, r in _levels.get(_lvl-1, [])]
+
+                        for _child in _child_aids[:1]:
+                            _x1 = _box_x(_aid) + _box_w(_aid) // 2
+                            _y1 = _row_y(_lvl)
+                            _x2 = _box_x(_child) + _box_w(_child) // 2
+                            _y2 = _row_y(_lvl-1) + _BOX_H
+
+                            _rel_type = _rel.get("type","FS")
+                            _rel_lag  = _rel.get("lag", 0)
+                            _lbl = _rel_type + (f"+{_rel_lag}d" if _rel_lag else "")
+
+                            _hl_aids = _critical_aids | _near_aids
+                            _ca = (_show_critical and _aid in _critical_aids
+                                   and _child in _critical_aids)
+                            _na = (_show_critical and not _ca
+                                   and _aid in _hl_aids and _child in _hl_aids)
+                            _arrow_col = ("#ef4444" if _ca
+                                          else "#f97316" if _na else "#64748b")
+                            _arrow_w   = "2.5" if (_ca or _na) else "1.5"
+                            parts.append(
+                                f'<line x1="{_x1}" y1="{_y1}" x2="{_x2}" y2="{_y2}" '
+                                f'stroke="{_arrow_col}" stroke-width="{_arrow_w}" '
+                                f'marker-end="url(#arrow)"/>'
+                            )
+                            # Label midpoint
+                            _mx = (_x1 + _x2) // 2 + 6
+                            _my = (_y1 + _y2) // 2
+                            parts.append(
+                                f'<rect x="{_mx-2}" y="{_my-9}" width="{len(_lbl)*7}" '
+                                f'height="13" fill="white" rx="2"/>'
+                            )
+                            parts.append(
+                                f'<text x="{_mx}" y="{_my}" font-size="10" '
+                                f'fill="#475569">{_lbl}</text>'
+                            )
+
+                # Draw activity boxes
+                for _lvl, _lvl_acts in sorted(_levels.items()):
+                    for _aid, _rel in _lvl_acts:
+                        _act  = _lc_act_map.get(_aid, {})
+                        _name = _act.get("activity_name", _aid)
+                        _stat = _act.get("activity_status","")
+                        _col  = _COLOURS.get(_stat, "#94a3b8")
+                        _bx   = _box_x(_aid)
+                        _by   = _row_y(_lvl)
+                        _bw   = _box_w(_aid)
+
+                        # Box shadow effect
+                        parts.append(
+                            f'<rect x="{_bx+2}" y="{_by+2}" width="{_bw}" '
+                            f'height="{_BOX_H}" rx="6" fill="#cbd5e1" opacity="0.5"/>'
+                        )
+                        # Main box — red if critical, dashed orange if near-critical
+                        _is_crit_box = _show_critical and _aid in _critical_aids
+                        _is_near_box = _show_critical and _aid in _near_aids
+                        _border_col  = ("#ef4444" if _is_crit_box
+                                        else "#f97316" if _is_near_box else _col)
+                        _border_w    = "3" if (_is_crit_box or _is_near_box) else "2"
+                        _dash        = ' stroke-dasharray="6,3"' if _is_near_box else ""
+                        parts.append(
+                            f'<rect x="{_bx}" y="{_by}" width="{_bw}" '
+                            f'height="{_BOX_H}" rx="6" '
+                            f'fill="{_col}" opacity="0.15" stroke="{_border_col}" '
+                            f'stroke-width="{_border_w}"{_dash}/>'
+                        )
+                        # Status bar on left — red / orange when highlighted
+                        _bar_col = _border_col if (_is_crit_box or _is_near_box) else _col
+                        parts.append(
+                            f'<rect x="{_bx}" y="{_by}" width="6" '
+                            f'height="{_BOX_H}" rx="3" fill="{_bar_col}"/>'
+                        )
+                        # Activity ID
+                        parts.append(
+                            f'<text x="{_bx+14}" y="{_by+17}" font-size="10" '
+                            f'fill="#64748b">{_aid}</text>'
+                        )
+                        # Activity name (truncated)
+                        _max_chars = max(10, (_bw - 20) // 7)
+                        _disp_name = _name if len(_name) <= _max_chars else _name[:_max_chars-1]+"…"
+                        parts.append(
+                            f'<text x="{_bx+14}" y="{_by+33}" font-size="11" '
+                            f'fill="#1e293b" font-weight="bold">{_disp_name}</text>'
+                        )
+                        # Duration label
+                        _dur_lbl = f"{_dur(_aid)}d"
+                        parts.append(
+                            f'<text x="{_bx+_bw-30}" y="{_by+17}" font-size="9" '
+                            f'fill="{_col}" text-anchor="middle">{_dur_lbl}</text>'
+                        )
+                        # Total float label (only when highlighting is on)
+                        if _show_critical and _aid in _float_map:
+                            _fl = _float_map[_aid]
+                            _fl_col = ("#ef4444" if _is_crit_box
+                                       else "#f97316" if _is_near_box else "#64748b")
+                            parts.append(
+                                f'<text x="{_bx+_bw-8}" y="{_by+_BOX_H-5}" font-size="9" '
+                                f'fill="{_fl_col}" text-anchor="end">Float {_fl}d</text>'
+                            )
+
+                parts.append("</svg>")
+                st.markdown("".join(parts), unsafe_allow_html=True)
+
+                # Summary table
+                if _show_critical:
+                    st.caption(
+                        f"🔴 Critical (float ≤ 0): {len(_critical_aids)} activities  ·  "
+                        f"🟠 Near-critical (float 1–{_near_float}d): {len(_near_aids)} activities. "
+                        "Float is calculated from remaining durations and logic within "
+                        "the displayed chain, measured to the selected activity. "
+                        "It will differ from P6 float, which also uses calendars, "
+                        "constraints and the full project network."
+                    )
+                with st.expander(f"📋 Chain details ({len(_chain)} activities)"):
+                    import pandas as _cpd
+                    _rows = []
+                    for _lvl, _aid, _rel in sorted(_chain):
+                        _act = _lc_act_map.get(_aid, {})
+                        _rows.append({
+                            "Level":      _lvl,
+                            "Activity ID":_aid,
+                            "Name":       _act.get("activity_name",""),
+                            "Status":     _act.get("activity_status",""),
+                            "Remaining":  _act.get("remaining_dur",""),
+                            "Rel. Type":  _rel.get("type","") if _rel else "—",
+                            "Lag (days)": str(_rel.get("lag", "")) if _rel else "—",
+                            "Float (days)": str(_float_map.get(_aid, "")) if _show_critical else "",
+                        })
+                    st.dataframe(
+                        _cpd.DataFrame(_rows),
+                        width='stretch',
+                        hide_index=True,
+                    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB: SITE MAP
+# Drawings are stored per project. Everyone who can see the tab can view them;
+# only roles with the "sitemap_manage" permission can upload or delete.
+# ══════════════════════════════════════════════════════════════════════════════
+
+if "sitemap" in tab_index:
+    with tab_index["sitemap"]:
+        st.subheader("🗺️ Site Map")
+        _sm_proj = st.session_state.get("selected_project", "")
+        if not _sm_proj or _sm_proj == "— No projects —":
+            st.info("Select a project in the sidebar to see its drawings.")
+        else:
+            _sm_can_manage = has_permission("sitemap_manage")
+            _sm_list = drawings_for_project(_sm_proj)
+            _sm_by_id = {d["id"]: d for d in _sm_list}
+            _sm_key = f"sm_pick_{_sm_proj}"
+            st.caption(f"Project: **{_sm_proj}**")
+
+            # Which drawing to show after an upload or delete is decided here,
+            # before the selectbox exists: widget state can't be changed once the
+            # widget has been created in a run.
+            _sm_next = st.session_state.pop("sm_select_next", None)
+            if _sm_next in _sm_by_id:
+                st.session_state[_sm_key] = _sm_next
+            if st.session_state.get(_sm_key) not in _sm_by_id:
+                st.session_state.pop(_sm_key, None)      # stale (e.g. deleted elsewhere)
+
+            if not _sm_list:
+                st.info(
+                    "No drawings have been uploaded for this project yet."
+                    + (" Use the upload section below to add one."
+                       if _sm_can_manage else "")
+                )
+            else:
+                _sm_c1, _sm_c2 = st.columns([3, 1])
+                with _sm_c1:
+                    _sm_id = st.selectbox(
+                        "Drawing", options=list(_sm_by_id), key=_sm_key,
+                        format_func=lambda i: (
+                            f"{_sm_by_id[i]['name']}  "
+                            f"({'PDF' if _sm_by_id[i]['kind'] == 'pdf' else 'image'})"),
+                    )
+                with _sm_c2:
+                    _sm_h = st.slider("Viewer height", 400, 1200, 750, 50,
+                                      key="sm_height")
+                _sm_rec  = _sm_by_id[_sm_id]
+                _sm_data = get_drawing_bytes(_sm_rec)
+                if _sm_data is None:
+                    st.error("The file for this drawing is missing from the server.")
+                else:
+                    show_html_viewer(
+                        build_drawing_viewer_html(
+                            _sm_rec["kind"], _sm_data, _sm_rec["mime"]),
+                        int(_sm_h),
+                    )
+                    _sm_fname = _sm_rec["original_name"].replace("`", "")
+                    st.caption(
+                        f"`{_sm_fname}` · {_sm_rec['size_kb']:,.0f} KB · uploaded by "
+                        f"{_sm_rec['uploaded_by']} on {_sm_rec['uploaded_at']}"
+                        + ("  ·  Vector PDF: zoom in as far as you like and it stays sharp."
+                           if _sm_rec["kind"] == "pdf" else
+                           "  ·  Image: it will soften when zoomed past its original resolution.")
+                    )
+                    st.download_button(
+                        "⬇️  Download original", data=_sm_data,
+                        file_name=_sm_rec["original_name"], mime=_sm_rec["mime"],
+                        key=f"sm_dl_{_sm_rec['id']}",
+                    )
+
+            if _sm_can_manage:
+                st.divider()
+                _sm_ver = st.session_state.get("sm_ver", 0)
+                with st.expander("⬆️  Upload a drawing", expanded=not _sm_list):
+                    st.caption(
+                        f"PDF, PNG, JPG or WebP, up to {SITEMAP_MAX_MB} MB. "
+                        "PDFs are shown as vector drawings; images are raster."
+                    )
+                    _sm_up = st.file_uploader(
+                        "Drawing file", type=["pdf", "png", "jpg", "jpeg", "webp"],
+                        key=f"sm_file_{_sm_ver}",
+                    )
+                    _sm_name = st.text_input(
+                        "Name", placeholder="e.g. Level 2 floor plan",
+                        key=f"sm_name_{_sm_ver}",
+                    )
+                    if st.button("Upload drawing", type="primary",
+                                 disabled=_sm_up is None, key=f"sm_upload_{_sm_ver}"):
+                        try:
+                            _sm_new, _sm_err = add_drawing(
+                                _sm_proj, _sm_name, _sm_up.name, _sm_up.getvalue(),
+                                st.session_state.display_name)
+                        except OSError as _e:
+                            _sm_new, _sm_err = None, f"The file could not be saved: {_e}"
+                        if _sm_err:
+                            st.error(_sm_err)
+                        else:
+                            st.session_state["sm_select_next"] = _sm_new["id"]
+                            st.session_state["sm_ver"] = _sm_ver + 1
+                            st.toast(f"Uploaded “{_sm_new['name']}”.")
+                            st.rerun()
+
+                if _sm_list:
+                    with st.expander("🗑  Delete this drawing"):
+                        st.warning(
+                            f"This permanently deletes “{_sm_rec['name']}” "
+                            "and its file from the server.")
+                        _sm_ok = st.checkbox("I understand this can't be undone",
+                                             key=f"sm_del_ok_{_sm_rec['id']}")
+                        if st.button("Delete drawing", disabled=not _sm_ok,
+                                     key=f"sm_del_{_sm_rec['id']}"):
+                            delete_drawing(_sm_rec["id"])
+                            _sm_left = [d for d in _sm_list if d["id"] != _sm_rec["id"]]
+                            if _sm_left:
+                                st.session_state["sm_select_next"] = _sm_left[0]["id"]
+                            st.toast(f"Deleted “{_sm_rec['name']}”.")
+                            st.rerun()
