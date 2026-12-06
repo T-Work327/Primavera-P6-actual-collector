@@ -42,7 +42,8 @@
     "project_roles": {
       "chou": "engineer",
       "developer": "developer",
-      "egaeta": "admin"
+      "egaeta": "admin",
+      "yusuf": "engineer"
     }
   },
   "HHCL-1223": {
@@ -55,6 +56,7 @@
     "project_roles": {
       "egaeta": "engineer",
       "chou": "admin",
+      "yusuf": "admin",
       "developer": "developer"
     }
   }
