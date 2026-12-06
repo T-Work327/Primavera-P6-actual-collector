@@ -37,6 +37,7 @@
     "allowed_users": [
       "chou",
       "developer",
+      "yusuf",
       "egaeta"
     ],
     "project_roles": {
@@ -50,6 +51,7 @@
     "allowed_users": [
       "egaeta",
       "chou",
+      "yusuf",
       "developer"
     ],
     "report_date": "2026-07-28",
